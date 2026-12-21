@@ -132,17 +132,23 @@ FCONTOUR_COLOURS = {
 DRAW_UNITARITY = True   # set False to omit the partial-wave unitarity guide
                         # (the shaded wedge then becomes kinematic-only)
 BOUNDARY_SUFFIX = ""
+# Optional separate location and tag for the halo grids (default None: the same
+# directory and tag as every other boundary file).
+HALO_BOUNDARY_DIR = None
+HALO_BOUNDARY_SUFFIX = None
 
 
 def _resolve_boundary_path(halo_profile: str, model_kind: str, dm_type: str,
                            operator: str, majorana: bool,
                            source_tag: str = "halo") -> Path:
     majorana_suffix = "_majorana" if majorana else ""
+    suffix = BOUNDARY_SUFFIX if HALO_BOUNDARY_SUFFIX is None else HALO_BOUNDARY_SUFFIX
+    folder = BOUNDARY_DIR if HALO_BOUNDARY_DIR is None else Path(HALO_BOUNDARY_DIR)
     name = (
         f"mcmc_{halo_profile}_{source_tag}_{model_kind}_"
-        f"{dm_type}_{operator}{majorana_suffix}{BOUNDARY_SUFFIX}_90cl.npz"
+        f"{dm_type}_{operator}{majorana_suffix}{suffix}_90cl.npz"
     )
-    return BOUNDARY_DIR / name
+    return folder / name
 
 
 def _paper_y_axis_values(lambda_GeV, dm_type, operator):
@@ -238,8 +244,12 @@ def plot_sensitivity_panel(ax, operator_key: str, halo_profile: str,
                            annotate_validity: bool = True,
                            validity_fill_color: str = "cyan",
                            validity_line_color: str | None = None,
-                           unitarity_line_color: str | None = None):
+                           unitarity_line_color: str | None = None,
+                           hide_contour_levels=()):
     """Draw a single f_required(m_chi, Lambda) sensitivity panel.
+
+    ``hide_contour_levels`` lists exposure levels whose contour line is not
+    drawn (the legend proxy is still returned). Default: every level is drawn.
 
     ``contour_colours`` maps exposure levels (float) to matplotlib colours.
     When None the module-level FCONTOUR_COLOURS is used. Pass a dict from the
@@ -300,14 +310,15 @@ def plot_sensitivity_panel(ax, operator_key: str, halo_profile: str,
             colour = _colours.get(float(f_level), "white")
             lw = 3.0 if float(f_level) == 1.0 else 2.2
             ls = "-" if float(f_level) == 1.0 else "--"
-            ax.contour(
-                mchi_axis, lambda_plot_axis, f_req.T,
-                levels=[float(f_level)],
-                colors=[colour],
-                linewidths=lw,
-                linestyles=ls,
-                zorder=5,
-            )
+            if float(f_level) not in {float(v) for v in hide_contour_levels}:
+                ax.contour(
+                    mchi_axis, lambda_plot_axis, f_req.T,
+                    levels=[float(f_level)],
+                    colors=[colour],
+                    linewidths=lw,
+                    linestyles=ls,
+                    zorder=5,
+                )
             lbl = _labels.get(float(f_level), f"$f={f_level:g}$")
             contour_handles.append(Line2D([0], [0], color=colour, lw=lw, ls=ls, label=lbl))
         except Exception:

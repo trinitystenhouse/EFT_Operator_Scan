@@ -1,0 +1,80 @@
+# DarkSide-50 Collaboration, Phys. Rev. Lett. 130, 101001 (2023) (arXiv:2207.11967), Fig. 3 (page 5).
+# autoplot: no -- read by make_uv_translation_bounds.ds50_migdal_sigma_si only
+# Observed 90% CL upper limits on the spin-independent DM-nucleon cross section with the Migdal
+#   effect included, for their two quenching-fluctuation models: NQ (red solid) and QF (red dashed).
+#   The ER-only dash-dotted curve is not included. Standard halo as in their text.
+# Extraction: no pixels. pdftocairo -svg of page 5; the two red 2.5-wide polylines of the Fig. 3
+#   group read node by node. Axes from the grey grid
+#   lines on the labelled values: x fit to 0.1, 1, 10 GeV (six other labelled lines: max 3e-5 dex),
+#   y fit to 1e-44 and 1e-34 cm^2 (nine lines between: max 2.3e-4 dex). Range 39 MeV - 10 GeV.
+# model  m_GeV  sigmaSI_cm2   (the two curves have their own mass nodes)
+NQ  3.900185e-02  1.709214e-35
+NQ  4.600185e-02  1.035271e-35
+NQ  5.400026e-02  6.642742e-36
+NQ  6.300329e-02  4.487875e-36
+NQ  7.300607e-02  3.120698e-36
+NQ  8.500104e-02  2.056243e-36
+NQ  1.000000e-01  1.382902e-36
+NQ  1.160041e-01  9.711463e-37
+NQ  1.349977e-01  6.646270e-37
+NQ  1.580059e-01  4.628581e-37
+NQ  1.840114e-01  3.297616e-37
+NQ  2.150052e-01  2.232964e-37
+NQ  2.510046e-01  1.536317e-37
+NQ  2.919950e-01  1.067487e-37
+NQ  3.410102e-01  7.530649e-38
+NQ  3.980099e-01  5.200902e-38
+NQ  4.640266e-01  3.652347e-38
+NQ  5.409932e-01  2.598158e-38
+NQ  6.300329e-01  1.862315e-38
+NQ  7.349834e-01  1.325793e-38
+NQ  8.569975e-01  9.431251e-39
+NQ  1.000000e+00  6.832327e-39
+NQ  1.165013e+00  7.653883e-40
+NQ  1.359080e+00  7.120143e-41
+NQ  1.583925e+00  1.356411e-41
+NQ  1.847097e+00  4.011931e-42
+NQ  2.153996e+00  1.608460e-42
+NQ  2.928167e+00  3.971662e-43
+NQ  3.413854e+00  2.328441e-43
+NQ  3.981072e+00  1.558855e-43
+NQ  4.640833e+00  1.213666e-43
+NQ  5.411254e+00  1.094710e-43
+NQ  6.308803e+00  1.129289e-43
+NQ  8.576260e+00  1.568343e-43
+NQ  1.000000e+01  1.979570e-43
+QF  3.900185e-02  1.715708e-35
+QF  4.600185e-02  1.039994e-35
+QF  6.300329e-02  4.481072e-36
+QF  7.300607e-02  3.134933e-36
+QF  8.500104e-02  2.067190e-36
+QF  1.000000e-01  1.383951e-36
+QF  1.160041e-01  9.718832e-37
+QF  1.349977e-01  6.641231e-37
+QF  1.580059e-01  4.639125e-37
+QF  1.840114e-01  3.297616e-37
+QF  2.150052e-01  2.236354e-37
+QF  2.510046e-01  1.535152e-37
+QF  2.919950e-01  1.065869e-37
+QF  3.410102e-01  7.502142e-38
+QF  3.980099e-01  5.177287e-38
+QF  4.640266e-01  3.138264e-38
+QF  5.409932e-01  9.198112e-39
+QF  6.300329e-01  2.250648e-39
+QF  7.349834e-01  5.383120e-40
+QF  8.569975e-01  1.598245e-40
+QF  1.000000e+00  5.418760e-41
+QF  1.165013e+00  2.033752e-41
+QF  1.359080e+00  8.449623e-42
+QF  1.583925e+00  3.909790e-42
+QF  1.847097e+00  1.907780e-42
+QF  2.153996e+00  1.010369e-42
+QF  2.510966e+00  5.604358e-43
+QF  2.928167e+00  3.285632e-43
+QF  3.413854e+00  2.093859e-43
+QF  3.981072e+00  1.486116e-43
+QF  4.640833e+00  1.199936e-43
+QF  5.411254e+00  1.103882e-43
+QF  6.308803e+00  1.146551e-43
+QF  8.576260e+00  1.589902e-43
+QF  1.000000e+01  1.982575e-43

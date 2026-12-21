@@ -217,6 +217,12 @@ BOUNDARY_SUFFIX = ""
 # overwrite an existing .npz. Falls back to BOUNDARY_SUFFIX when unset.
 DATASET_SUFFIX_OVERRIDE: dict[str, str] = {}
 
+# Optional separate location, tag and arm for the halo contour (defaults: the
+# same directory and tag as every other boundary file, raw_attenuation).
+HALO_BOUNDARY_DIR = None
+HALO_BOUNDARY_SUFFIX = None
+HALO_MODEL_KIND = "raw_attenuation"
+
 
 def _suffix_candidates() -> list[str]:
     """Every variant tag that might be worn by a boundary file this run."""
@@ -270,6 +276,8 @@ def discover_boundaries(operator_key: str, sources: list[str],
         # _parse_boundary_filename rebuilds "path" from the name it was handed,
         # which has the variant tag stripped -- point it back at the real file.
         parsed["path"] = path
+        if parsed["dataset"] == "halo" and HALO_MODEL_KIND != "raw_attenuation":
+            continue   # the halo records come from the separate location below
         if parsed["dataset"]  not in wanted_datasets: continue
         if parsed["dm_type"]  != cfg["dm_type"]:  continue
         if parsed["operator"] != cfg["operator"]: continue
@@ -278,6 +286,16 @@ def discover_boundaries(operator_key: str, sources: list[str],
         if parsed["dataset"] == "halo" and parsed["profile"] != halo_profile: continue
         if parsed["dataset"] == "dsph" and parsed["profile"] != dsph_selection: continue
         records.append(parsed)
+    if (HALO_MODEL_KIND != "raw_attenuation" and "halo" in wanted_datasets
+            and "halo" in wanted_source_tags):
+        folder = BOUNDARY_DIR if HALO_BOUNDARY_DIR is None else Path(HALO_BOUNDARY_DIR)
+        tag = BOUNDARY_SUFFIX if HALO_BOUNDARY_SUFFIX is None else HALO_BOUNDARY_SUFFIX
+        path = folder / (f"mcmc_{halo_profile}_halo_{HALO_MODEL_KIND}_{cfg['dm_type']}_"
+                         f"{cfg['operator']}{'_majorana' if cfg['majorana'] else ''}{tag}_90cl.npz")
+        if path.exists():
+            records.append({"dataset": "halo", "profile": halo_profile, "source": "halo",
+                            "dm_type": cfg["dm_type"], "operator": cfg["operator"],
+                            "majorana": bool(cfg["majorana"]), "path": path})
     return records
 
 
@@ -359,8 +377,12 @@ def plot_overlay_panel(ax, operator_key: str, records: list[dict],
                        validity_line_color="#666666",
                        validity_fill_color="cyan",
                        validity_fill_alpha=0.10,
-                       validity_label_color="#008B8B") -> list[Line2D]:
-    """Overlay all discovered dataset/source contours onto one panel."""
+                       validity_label_color="#008B8B",
+                       hide_datasets=()) -> list[Line2D]:
+    """Overlay all discovered dataset/source contours onto one panel.
+
+    ``hide_datasets`` names datasets whose contour is not drawn (the legend
+    handle is still returned). Default: every contour is drawn."""
     cfg = PANEL_CONFIGS[operator_key]
 
     # EFT-valid wedge (cyan shading + grey dashed boundary)
@@ -404,8 +426,9 @@ def plot_overlay_panel(ax, operator_key: str, records: list[dict],
         src_key = "measured" if rec["source"] in ("measured", "halo") else rec["source"]
         ss = SOURCE_STYLES.get(src_key, {"linestyle": "-", "lw": 1.8, "label_suffix": ""})
         label = ds["label"] + ss["label_suffix"]
-        ax.loglog(m, L, color=ds["color"], ls=ss["linestyle"], lw=ss["lw"],
-                  zorder=5, label=label)
+        if rec["dataset"] not in hide_datasets:
+            ax.loglog(m, L, color=ds["color"], ls=ss["linestyle"], lw=ss["lw"],
+                      zorder=5, label=label)
         if label not in seen_labels:
             handles.append(Line2D([0], [0], color=ds["color"], ls=ss["linestyle"],
                                   lw=ss["lw"], label=label))

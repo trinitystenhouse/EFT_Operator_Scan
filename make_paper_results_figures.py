@@ -32,9 +32,10 @@ Figures (matches paper numbering)
 
 Usage
 -----
-  python make_paper_results_figures.py                  # all five
+  python make_paper_results_figures.py --only 1         # Fig. 1
   python make_paper_results_figures.py --only 2 4       # selected
-  python make_paper_results_figures.py --copy-to ~/Documents/PhD/Year\ 2/my_work/EFT_Operator_Scan/paper_plots
+  python make_paper_results_figures.py --copy-to FOLDER # also copy the built files to FOLDER
+  See REPRODUCE.md for the commands that give the six paper figures.
 
 Editing recipes
 ---------------
@@ -48,7 +49,9 @@ Editing recipes
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -92,6 +95,8 @@ from helpers.trinity_plotting import (  # noqa: E402
     add_style_argument, apply_plot_style, current_savefig_kwargs, get_cmap_colors,
     normalise_plot_style, plasma_color, scaled_figsize as _figsize, style_sizing,
     theme_accent as _accent, theme_ink as _ink, theme_legend_kw,
+    apply_paper_figure_sizes, audit_paper_fonts, fit_report, paper_figsize,
+    paper_mathtext_shrink, paper_size, paper_width, register_paper_relayout,
 )
 
 # =============================================================================
@@ -122,6 +127,91 @@ _PRINT_BASE_FS, _PRINT_ANNOT_FS, _PRINT_LINEWIDTH = BASE_FS, ANNOT_FS, LINEWIDTH
 # style-aware nudge. _apply_paper_style() sets this; the figN() bodies read it.
 # Guarded so the paper layout is bit-for-bit what was published.
 _SLIDE = False
+
+# --- Paper figure standard ---------------------------------------------------
+# In the paper style every figure is built at the width it is included at in the
+# manuscript (\linewidth for Fig. 1, \textwidth for Figs. 2 to 5) and written at
+# exactly that width (fit_report), so LaTeX includes it at scale 1.00 and a type
+# size set here is the size on the page. Sizes come from the role table of
+# helpers/trinity_plotting.py (label, title and panel 9 pt, tick 8, legend 7.5,
+# annotation 6). The slide styles keep their own sizes and the tight crop.
+PAPER_VENUE = "revtex4-2_prd_twocolumn"       # measured PRD column and text widths
+# Maths scripts: drawn at PAPER_MATH_SCRIPT_RATIO of the base size (matplotlib's
+# default is 0.7), and any text carrying a script is set at PAPER_MATH_MIN_PT or
+# more, so scripts print at 6 pt or above (8 x 0.75 = 6).
+PAPER_MATH_SCRIPT_RATIO = 0.75
+PAPER_MATH_MIN_PT = 8.0
+_PAPER_STD = False      # True while the paper style is active (_apply_paper_style)
+# A maths script: _ or ^, a prime (drawn as a superscript) or a radical, whose
+# sign mathtext draws below the base size.
+_MATH_SCRIPT = re.compile(r"\$[^$]*(?:[_^']|\\sqrt)[^$]*\$")
+
+
+def _fs(role, legacy):
+    """Type size of a role: the role-table size in the paper style, ``legacy`` otherwise."""
+    return paper_size(role, legacy)
+
+
+def _text_fs(role, text, legacy):
+    """Size of a text of this role, raised to PAPER_MATH_MIN_PT when it carries a maths script."""
+    size = paper_size(role, None)
+    if size is None:
+        return legacy
+    return max(size, PAPER_MATH_MIN_PT) if _MATH_SCRIPT.search(str(text)) else size
+
+
+def _legend_fs(labels, legacy, role="legend"):
+    """Size of a legend's entries: as _text_fs, raised when any entry carries a maths script."""
+    size = paper_size(role, None)
+    if size is None:
+        return legacy
+    return max([size] + [_text_fs(role, t, legacy) for t in labels])
+
+
+def _fig_size(span, width, height):
+    """figsize: the measured include width in the paper style (same aspect), else the legacy size."""
+    if _PAPER_STD:
+        return paper_figsize(span, height / width, venue=PAPER_VENUE)
+    return _figsize(width, height)
+
+
+def _keep_below_axes(fig, artist, x, gap_in=0.06):
+    """Paper style: hold a figure legend or figure text ``gap_in`` inches below the
+    lowest axes (tick and axis labels and axes legends included), centred on figure
+    fraction ``x``, at every canvas size fit_report tries. No-op on other styles."""
+    if not _PAPER_STD:
+        return
+    is_legend = hasattr(artist, "set_bbox_to_anchor")
+    if is_legend:
+        artist.set_loc("upper center")
+    else:
+        artist.set_va("top")
+
+    def _place(f, _a=artist):
+        rend = f.canvas.get_renderer()
+        inv = f.transFigure.inverted()
+        y0 = min(inv.transform_bbox(a.get_tightbbox(rend)).y0 for a in f.axes if a.get_visible())
+        y = y0 - gap_in / f.get_size_inches()[1]
+        if is_legend:
+            _a.set_bbox_to_anchor((x, y), transform=f.transFigure)
+        else:
+            _a.set_position((x, y))
+
+    register_paper_relayout(fig, _place)
+
+
+def _save_figure(fig, stem, span):
+    """Write stem.pdf and stem.png. Paper style: exactly the include width of ``span``
+    (fit_report, which also logs the canvas scale to fit_report.json beside the figure),
+    after a check that no text or maths script falls below 6 pt. Other styles: the
+    tight crop, as before."""
+    if _PAPER_STD:
+        audit_paper_fonts(fig)
+        fit_report(fig, str(stem), paper_width(span, PAPER_VENUE), dpi=220)
+    else:
+        fig.savefig(str(stem) + ".pdf", bbox_inches="tight")
+        fig.savefig(str(stem) + ".png", dpi=220, bbox_inches="tight")
+
 
 # --- Shared legend styling (Totani convention). Every figN() uses this ------
 LEGEND_KW = dict(frameon=True, framealpha=0.6, facecolor="white", edgecolor="0.7")
@@ -194,6 +284,83 @@ EFT_BOUNDARY_SUFFIX = os.environ.get("EFT_BOUNDARY_SUFFIX", "_profnorm_removalfi
 # a loud failure rather than a quiet wrong figure.
 EFT_IGRB_BOUNDARY_SUFFIX = os.environ.get(
     "EFT_IGRB_BOUNDARY_SUFFIX", "_profnorm_removalfix_igrbfix2")
+
+# Optional replacement of the halo contour that "this work" draws. Default (empty
+# kind): the raw_attenuation grids of EFT_BOUNDARY_SUFFIX, exactly as before. With
+# a kind (e.g. transport_aboveband) Figs. 2-5 read the halo contour of that arm
+# from the given directory and tag, the expected bands are not drawn (they belong
+# to the default grids), and an optional text is stamped on the figure. Set by
+# the environment variables below or by the command-line options of main().
+_HEADLINE = {
+    "kind": os.environ.get("EFT_HEADLINE_KIND", ""),
+    "dir": os.environ.get("EFT_HEADLINE_DIR", ""),
+    "suffix": os.environ.get("EFT_HEADLINE_SUFFIX", ""),
+    "mark": os.environ.get("EFT_HEADLINE_MARK", ""),
+}
+
+
+# Optional range over several foreground models. Default (no suffixes): nothing
+# changes. With suffixes, the halo contour of the headline arm is read for each
+# listed suffix from the given directory (same file naming as the headline
+# files) and the rho^2 curve of Figs. 2-5 gets a shaded band between the lowest
+# and the highest of those contours on the mass nodes they share. The band
+# replaces the stored expected band, which is not drawn in this mode. Needs
+# --headline-kind. Set by the environment variables below or by --band-* options.
+_MEMBER_BAND = {
+    "dir": os.environ.get("EFT_BAND_DIR", ""),
+    "suffixes": [s for s in os.environ.get("EFT_BAND_SUFFIXES", "").split(",") if s],
+    "label": os.environ.get("EFT_BAND_LABEL", "range over foreground models"),
+}
+
+
+# With a member range the rho^2 result is drawn as the band alone: the fill and a
+# line on each of its two edges, with no central curve. The edges are in the colour
+# of the fill, at a width (points) that lets the pair read as one object where the
+# band is about one line width across.
+MEMBER_BAND_EDGE_LW = 1.0
+
+
+def _member_band_on():
+    return bool(_MEMBER_BAND["suffixes"])
+
+
+def _member_band_paths(operator_key):
+    import make_paper_style_operator_overlays as _mp
+    from helpers.member_band import member_file
+    if not _HEADLINE["kind"]:
+        raise RuntimeError("a band over members needs --headline-kind (the arm whose contours are ranged)")
+    cfg = _mp.PANEL_CONFIGS[operator_key]
+    folder = _MEMBER_BAND["dir"] or _HEADLINE["dir"] or _HERE / "constraint_boundaries"
+    out = []
+    for entry in _MEMBER_BAND["suffixes"]:
+        # "FOLDER::TAG" names the folder of that member, a bare "TAG" uses the shared folder.
+        own, _, tag = entry.rpartition("::")
+        out.append(member_file(own or folder, "pixelwise_global_rho2", _HEADLINE["kind"], cfg["dm_type"],
+                               cfg["operator"], cfg["majorana"], tag))
+    return out
+
+
+def _halo_kind():
+    """Model kind of the halo contour that this build draws."""
+    return _HEADLINE["kind"] or "raw_attenuation"
+
+
+def _apply_headline(module):
+    """Point a plotting module's halo reads at the headline arm (no-op by default)."""
+    if not _HEADLINE["kind"]:
+        return
+    module.HALO_BOUNDARY_DIR = _HEADLINE["dir"] or None
+    module.HALO_BOUNDARY_SUFFIX = _HEADLINE["suffix"] or None
+    if hasattr(module, "HALO_MODEL_KIND"):
+        module.HALO_MODEL_KIND = _HEADLINE["kind"]
+
+
+def _stamp(fig):
+    """Optional marking text above a candidate figure (no-op by default)."""
+    if _HEADLINE["mark"]:
+        fig.text(0.5, 1.0, _HEADLINE["mark"], ha="center", va="bottom", fontsize=_fs("annotation", 5.5),
+                 color="#B00020", transform=fig.transFigure)
+
 
 # Bin geometry each dataset must be carrying (core/bin_geometry.py). Grids built
 # before 2026-09-18 record no f_bin at all and used a hard-coded 0.231, the halo
@@ -423,7 +590,9 @@ class _BandedHandle(tuple):
     handle as its members overlaid; get_label() is here because
     draw_bottom_grouped_legend reads it off every handle."""
     def __new__(cls, swatch, line, label=None):
-        obj = super().__new__(cls, (swatch, line))
+        # With a member range the line is left out: the swatch (fill plus edges)
+        # alone is the legend entry.
+        obj = super().__new__(cls, (swatch,) if _member_band_on() else (swatch, line))
         obj._label = line.get_label() if label is None else label
         return obj
 
@@ -433,12 +602,26 @@ class _BandedHandle(tuple):
 
 def _band_swatch(color):
     from matplotlib.patches import Patch
+    if _member_band_on():
+        from matplotlib.colors import to_rgba
+        return Patch(facecolor=to_rgba(color, EXPECTED_BAND_ALPHA), edgecolor=color,
+                     linewidth=MEMBER_BAND_EDGE_LW)
     return Patch(facecolor=color, alpha=EXPECTED_BAND_ALPHA, edgecolor="none")
 
 
 def _expected_band(operator_key, profile="pixelwise_global_rho2"):
-    """(m_chi, Lambda_16, Lambda_84) in raw GeV for a Fig. 3 operator, or None."""
-    if not DRAW_EXPECTED_BAND:
+    """(m_chi, Lambda_16, Lambda_84) in raw GeV for a Fig. 3 operator, or None.
+
+    With a member range selected (see _MEMBER_BAND) this is instead the lowest
+    and highest member contour for the rho^2 curve, and None for any other profile.
+    """
+    if _member_band_on():
+        if profile != "pixelwise_global_rho2":
+            return None
+        from helpers.member_band import load_member_range
+        m, lo, hi = load_member_range(_member_band_paths(operator_key))
+        return (m, lo, hi) if m.size else None
+    if not DRAW_EXPECTED_BAND or _HEADLINE["kind"]:
         return None
     toy_key = EXPECTED_BAND_OPERATOR.get(operator_key, operator_key)
     tag = "" if profile == "pixelwise_global_rho2" else "_" + profile.replace("pixelwise_global_", "")
@@ -465,7 +648,16 @@ def _draw_expected_band(ax, operator_key, color, zorder, profile="pixelwise_glob
     ok = np.isfinite(lo) & np.isfinite(hi)
     ax.fill_between(m, np.where(ok, lo, 1.0), np.where(ok, hi, 1.0), where=ok,
                     color=color, alpha=EXPECTED_BAND_ALPHA, lw=0, zorder=zorder)
+    if _member_band_on():
+        # A line at each edge, in the colour of the fill.
+        for edge in (lo, hi):
+            ax.plot(m, np.where(ok, edge, np.nan), color=color, lw=MEMBER_BAND_EDGE_LW, zorder=zorder + 0.01)
     return True
+
+
+def _band_text(default):
+    """Legend wording for a banded curve: the member-range label, else ``default``."""
+    return _MEMBER_BAND["label"] if _member_band_on() else default
 
 # Fig 4 multi-dataset overlay
 FIG4_DATASETS = ["halo", "igrb"]           # drop 'dsph' -- profile-normalised fit degenerate
@@ -495,6 +687,9 @@ FIG4_DSPH_SELECTION = "classical"
 # holds every scatterer mass we want to overlay -- typically two or three
 # benchmarks bracketing the light-scatterer window preferred by the halo fit.
 # FIG5_MCHI is kept as a single-value alias for backward compatibility.
+# Heights of the two column-width figures built with --fig5-split (the dark-Higgs
+# figure carries its key below the axes, the doublet figure names its curves in-panel).
+FIG5_SPLIT_H_LEFT, FIG5_SPLIT_H_RIGHT = 2.75, 2.55
 FIG5_MCHI_LIST  = [1.0e-2, 1.0e-1, 1.0]   # 10 MeV, 100 MeV, 1 GeV
 FIG5_MCHI       = FIG5_MCHI_LIST[1]        # legacy single-value fallback (100 MeV)
 
@@ -715,9 +910,9 @@ def _fig3_draw_overlays(ax, operator_key):
         # a 14-decade panel, so by eye they read as the same height and have
         # already drawn a query. The number is what distinguishes them; the drawn
         # height cannot. Offsets are multiplicative because both axes are log.
-        ax.text(x_lo * 10 ** 0.25, y_lo * 10 ** 0.25,
-                rf"$\Lambda_{{\rm therm}}={FIG3_LAMBDA_THERM[operator_key]:g}$ GeV",
-                color=_ink("0.25"), fontsize=ANNOT_FS - 2.0,
+        _therm_txt = rf"$\Lambda_{{\rm therm}}={FIG3_LAMBDA_THERM[operator_key]:g}$ GeV"
+        ax.text(x_lo * 10 ** 0.25, y_lo * 10 ** 0.25, _therm_txt,
+                color=_ink("0.25"), fontsize=_text_fs("annotation", _therm_txt, ANNOT_FS - 2.0),
                 ha="left", va="bottom", zorder=61,
                 bbox=dict(boxstyle="round,pad=0.14", fc=_ink("white"),
                           ec="none", alpha=0.72))
@@ -825,7 +1020,7 @@ def _apply_paper_style(style="paper"):
     global FIG5_DH_LABEL_COLOR, FIG5_DP_LABEL_COLOR
     global FIG3_PROFILE_COLORS, FIG4_DATASET_COLOURS
 
-    global BASE_FS, ANNOT_FS, LINEWIDTH, FIG5_LEGEND_KW, _SLIDE
+    global BASE_FS, ANNOT_FS, LINEWIDTH, FIG5_LEGEND_KW, _SLIDE, _PAPER_STD
     global FIG2_TITLE_FS, FIG2_EFT_LABEL_FS, FIG2_UNITARITY_LABEL_FS
     global FIG3_TITLE_FS, FIG3_EFT_LABEL_FS, FIG3_UNITARITY_LABEL_FS
     global FIG4_TITLE_FS, FIG4_EFT_LABEL_FS, FIG4_UNITARITY_LABEL_FS
@@ -835,6 +1030,9 @@ def _apply_paper_style(style="paper"):
     sizing = style_sizing(style, linewidth=_PRINT_LINEWIDTH if style == "paper" else None)
     apply_plot_style(style, base_fontsize=sizing["fontsize"],
                      linewidth=sizing["linewidth"], n_colors=14, cmap_name="plasma")
+    # Role sizes into rcParams (a no-op on the slide styles).
+    apply_paper_figure_sizes()
+    _PAPER_STD = style == "paper"
 
     # Rescale the explicit type sizes from the print baseline. ANNOT_FS keeps
     # its ratio to BASE_FS, so dense in-panel annotations stay proportionally
@@ -917,7 +1115,7 @@ def f1_uv_complete_tau_vs_mchi(out_dir: Path) -> Path:
     for the perturbatively-consistent dark-Higgs portal and PQG channels,
     saturating y_chi <= sqrt(4pi) and sin theta <= 0.33.
 
-    The physics (Higgs loop form factors, NFW J-factor, gravitational
+    The physics (Higgs loop form factors, galactic and cosmological columns, gravitational
     scaling) is computed by helpers imported from make_uv_complete_tau_vs_mchi.
     Everything below is layout / styling.
     """
@@ -938,7 +1136,7 @@ def f1_uv_complete_tau_vs_mchi(out_dir: Path) -> Path:
     tau_grav_gal    = tau_gravitational_pqg(mchi, j_factor=j_gal)
 
     # --- layout ------------------------------------------------------------
-    fig, ax = plt.subplots(figsize=_figsize(FIG1_WIDTH, FIG1_HEIGHT))
+    fig, ax = plt.subplots(figsize=_fig_size("column", FIG1_WIDTH, FIG1_HEIGHT))
     col_higgs = FIG1_HIGGS_COLOR
     col_grav  = FIG1_GRAV_COLOR
     col_thres = FIG1_THRESHOLD_COLOR
@@ -953,9 +1151,12 @@ def f1_uv_complete_tau_vs_mchi(out_dir: Path) -> Path:
     ax.loglog(mchi, tau_grav_cosmo,  color=col_grav,  ls="--", lw=2.0)
     ax.axhline(2.56e-2, color=col_thres, ls=":", lw=1.4)
     ax.axvline(M_PL, color=_ink("0.45"), ls=(0, (1, 1)), lw=1.1)
+    # Horizontal in the paper style: a rotated label would be read as an axis
+    # label by the size check, and "M_Pl" is short enough to sit beside the line.
     ax.annotate(r"$M_{\rm Pl}$", xy=(M_PL, 8.0e-6), xytext=(-4, 0),
                 textcoords="offset points", ha="right", va="center",
-                rotation=90, fontsize=ANNOT_FS, color=_ink("0.35"))
+                rotation=0 if _PAPER_STD else 90,
+                fontsize=_text_fs("annotation", r"$M_{\rm Pl}$", ANNOT_FS), color=_ink("0.35"))
 
     ax.set_xlim(1.0, 1.6e19)
     # Top at 1e3, not 1: at 1 the dotted detection floor (2.6e-2) sat on the
@@ -964,7 +1165,7 @@ def f1_uv_complete_tau_vs_mchi(out_dir: Path) -> Path:
     ax.set_yticks([10.0 ** k for k in range(0, -71, -10)])
     ax.set_xlabel(r"$m_\chi$ [GeV]")
     ax.set_ylabel(r"$\tau_{\rm max}$")
-    ax.tick_params(labelsize=BASE_FS - 2, length=5)
+    ax.tick_params(labelsize=_fs("tick", BASE_FS - 2), length=5)
     ax.tick_params(which="minor", length=3)
     ax.grid(True, which="both", alpha=0.22)
 
@@ -977,7 +1178,8 @@ def f1_uv_complete_tau_vs_mchi(out_dir: Path) -> Path:
     ax.legend(handles=handles, loc="upper center",
               bbox_to_anchor=(0.35, 0.55),
               borderpad=0.4, handletextpad=0.5, labelspacing=0.35,
-              **LEGEND_KW)
+              **dict(LEGEND_KW, **({"fontsize": _legend_fs([h.get_label() for h in handles], None)}
+                                   if _PAPER_STD else {})))
     # One line is exactly the panel width in print. On a slide the same string
     # is ~11% wider relative to the axes and runs off the right edge, so break
     # it after "floor" there rather than shrinking it below ANNOT_FS.
@@ -997,7 +1199,7 @@ def f1_uv_complete_tau_vs_mchi(out_dir: Path) -> Path:
         textcoords="axes fraction",
         ha="left",
         va="top",
-        fontsize=ANNOT_FS,
+        fontsize=_text_fs("annotation", _floor_label, ANNOT_FS),
         color=col_thres,
         )
     ax.annotate(
@@ -1008,15 +1210,14 @@ def f1_uv_complete_tau_vs_mchi(out_dir: Path) -> Path:
         textcoords="axes fraction",
         ha="right",
         va="center",
-        fontsize=ANNOT_FS,
+        fontsize=_fs("annotation", ANNOT_FS),
         color=col_shade_text,
     )
 
     fig.tight_layout()
     stem = out_dir / "f1_uv_complete_tau_vs_mchi"
     out_dir.mkdir(parents=True, exist_ok=True)
-    fig.savefig(str(stem) + ".pdf", bbox_inches="tight")
-    fig.savefig(str(stem) + ".png", dpi=220, bbox_inches="tight")
+    _save_figure(fig, stem, "column")
     plt.close(fig)
     print(f"  wrote {_rel(stem)}.pdf")
     return stem.with_suffix(".pdf")
@@ -1042,6 +1243,7 @@ def f2_sensitivity_map(out_dir: Path) -> Path:
     _sm.OMEGA_MAX_OVERRIDE = EFT_OMEGA_MAX_GEV
     _sm.BOUNDARY_SUFFIX = EFT_BOUNDARY_SUFFIX
     _sm.DRAW_UNITARITY  = DRAW_UNITARITY
+    _apply_headline(_sm)
 
     n = len(FIG2_OPERATORS)
     # 2 cols x 2 rows for the four-operator set. Fig 2 owns its own grid here;
@@ -1052,18 +1254,19 @@ def f2_sensitivity_map(out_dir: Path) -> Path:
     nslots = ncols * nrows
 
     fig, axes = plt.subplots(nrows, ncols,
-                             figsize=_figsize(FIG2_WIDTH, FIG2_HEIGHT),
+                             figsize=_fig_size("text", FIG2_WIDTH, FIG2_HEIGHT),
                              squeeze=False)
     axes = axes.ravel()
 
-    title_fs = BASE_FS + 1
-    axlbl_fs = BASE_FS
-    tick_fs  = BASE_FS - 2
-    anno_fs  = ANNOT_FS
+    title_fs = _fs("title", BASE_FS + 1)
+    axlbl_fs = _fs("label", BASE_FS)
+    tick_fs  = _fs("tick", BASE_FS - 2)
+    anno_fs  = _fs("annotation", ANNOT_FS)
 
     contour_handles_acc = []
     last_heat = None
     plotted = []
+    _fig2_band = False
     for i, op in enumerate(FIG2_OPERATORS):
         # We pass an empty title_override AND annotate_validity=False so that
         # the sub-module doesn't draw either — everything visible in-panel is
@@ -1071,7 +1274,7 @@ def f2_sensitivity_map(out_dir: Path) -> Path:
         # constants at the top of this script.
         handles, heat = plot_sensitivity_panel(
             axes[i], op, "pixelwise_global_rho2",
-            model_kind="raw_attenuation",
+            model_kind=_halo_kind(),
             contour_levels=FIG2_CONTOURS,
             contour_colours=FIG2_CONTOUR_COLOURS,
             contour_labels=FIG2_CONTOUR_LABELS,
@@ -1087,9 +1290,17 @@ def f2_sensitivity_map(out_dir: Path) -> Path:
             validity_fill_color=COL_EXCLUSION,
             validity_line_color=COL_EXCLUSION,
             unitarity_line_color="#c4c4c4",
+            # With a member range the x1 contour is the band; its line is not drawn.
+            hide_contour_levels=(1.0,) if _member_band_on() else (),
         )
         # Clear whatever axes title the sub-module may still have set.
         axes[i].set_title("")
+
+        # Range over the member contours, drawn on the current-sensitivity (x1)
+        # contour; the heat map and the higher-exposure contours stay those of
+        # the headline member. Just beneath the contour lines (zorder 5).
+        if _member_band_on() and _draw_expected_band(axes[i], op, FIG2_CONTOUR_COLOURS[1.0], zorder=4.6):
+            _fig2_band = True
 
         # In-panel title (top-left, white, bold) -- edit FIG2_TITLE_* to move / recolour.
         panel_title = FIG2_TITLE_OVERRIDES.get(op, PANEL_CONFIGS[op]["title"])
@@ -1097,7 +1308,7 @@ def f2_sensitivity_map(out_dir: Path) -> Path:
             FIG2_TITLE_XY[0], FIG2_TITLE_XY[1], panel_title,
             transform=axes[i].transAxes,
             color=FIG2_TITLE_COLOR,
-            fontsize=BASE_FS,
+            fontsize=_text_fs("panel", panel_title, BASE_FS),
             fontweight=FIG2_TITLE_FONTWEIGHT,
             ha=FIG2_TITLE_HALIGN, va=FIG2_TITLE_VALIGN,
             zorder=10,
@@ -1108,7 +1319,7 @@ def f2_sensitivity_map(out_dir: Path) -> Path:
             FIG2_EFT_LABEL_XY[0], FIG2_EFT_LABEL_XY[1], FIG2_EFT_LABEL_TEXT,
             transform=axes[i].transAxes,
             color=FIG2_EFT_LABEL_COLOR,
-            fontsize=ANNOT_FS,
+            fontsize=_text_fs("annotation", FIG2_EFT_LABEL_TEXT, ANNOT_FS),
             fontweight=FIG2_EFT_LABEL_FONTWEIGHT,
             ha="left", va="bottom",
             zorder=10,
@@ -1128,7 +1339,7 @@ def f2_sensitivity_map(out_dir: Path) -> Path:
             axes[i].text(
                 x_anchor, y_anchor, FIG2_UNITARITY_LABEL_TEXT,
                 color=FIG2_UNITARITY_LABEL_COLOR,
-                fontsize=FIG2_UNITARITY_LABEL_FS,
+                fontsize=_text_fs("annotation", FIG2_UNITARITY_LABEL_TEXT, FIG2_UNITARITY_LABEL_FS),
                 rotation=FIG2_UNITARITY_LABEL_ROT,
                 rotation_mode="anchor",
                 ha="center", va="bottom",
@@ -1186,12 +1397,18 @@ def f2_sensitivity_map(out_dir: Path) -> Path:
                 seen[lbl] = h
         handles = list(seen.values())
         labels = list(seen.keys())
+        if _fig2_band:
+            _lbl_now = FIG2_CONTOUR_LABELS[1.0]
+            for _j, (_h, _l) in enumerate(zip(handles, labels)):
+                if _l == _lbl_now:
+                    labels[_j] = _l + ", " + _band_text("band")
+                    handles[_j] = _BandedHandle(_band_swatch(FIG2_CONTOUR_COLOURS[1.0]), _h, labels[_j])
         # Append the CDM reference proxy so the dotted-yellow line is explained.
         from matplotlib.lines import Line2D
         handles.append(Line2D([0], [0], color=FIG2_CDM_COLOR,
                               linestyle=":", linewidth=1.4))
         labels.append(FIG2_CDM_LABEL)
-        fig.legend(
+        _leg2 = fig.legend(
             handles, labels,
             loc="lower center",
             # Raised 2026-08-08: at 2x2 the panel block is shorter than
@@ -1202,19 +1419,21 @@ def f2_sensitivity_map(out_dir: Path) -> Path:
             ncol=3,
             # No title: the legend also carries the CDM reference line, which
             # is not an exposure contour.
-            fontsize=BASE_FS,
+            fontsize=_legend_fs(labels, BASE_FS),
             handlelength=2.6, handletextpad=0.6,
             columnspacing=1.6, borderaxespad=0.0, borderpad=0.4,
             **LEGEND_KW,
         )
+
+        _keep_below_axes(fig, _leg2, 0.45)
 
     fig.tight_layout(rect=[0.0, 0.06, 0.85, 0.97])
     fig.subplots_adjust(wspace=0.08, hspace=0.12)
 
     stem = out_dir / "f2_sensitivity_map"
     out_dir.mkdir(parents=True, exist_ok=True)
-    fig.savefig(str(stem) + ".pdf", bbox_inches="tight")
-    fig.savefig(str(stem) + ".png", dpi=220, bbox_inches="tight")
+    _stamp(fig)
+    _save_figure(fig, stem, "text")
     plt.close(fig)
     print(f"  wrote {_rel(stem)}.pdf")
     return stem.with_suffix(".pdf")
@@ -1260,7 +1479,10 @@ def f3_halo_constraints(out_dir: Path) -> Path:
     # (~100 boundary points vs 800) and do not exist at all for
     # rayleigh_full_majorana, so including them would draw a curve and a legend
     # entry in two panels of three.
-    _mp.DATA_DRIVEN_MODEL_KINDS = ("raw_attenuation",)
+    _mp.DATA_DRIVEN_MODEL_KINDS = (_halo_kind(),)
+    _apply_headline(_mp)
+    # With a member range the rho^2 contour is the band; its line is not drawn.
+    _mp.HIDE_DATA_DRIVEN_PROFILES = ("pixelwise_global_rho2",) if _member_band_on() else ()
     # That module builds its bottom-strip legend from its own module-level
     # LEGEND_KW, fixed at import before any style was active -- so on a dark
     # style it would paint a white panel across the slide. Re-theme it here,
@@ -1339,7 +1561,8 @@ def f3_halo_constraints(out_dir: Path) -> Path:
     ncols = 3
     nrows = 1
     fig, axes = plt.subplots(nrows, ncols,
-                             figsize=_figsize(
+                             figsize=_fig_size(
+                                 "text",
                                  FIG3_WIDTH_SLIDE if _SLIDE else FIG3_WIDTH,
                                  FIG3_HEIGHT_SLIDE if _SLIDE else FIG3_HEIGHT))
     axes = np.atleast_1d(axes).ravel()
@@ -1368,10 +1591,10 @@ def f3_halo_constraints(out_dir: Path) -> Path:
             data_driven_profiles=FIG3_PROFILES,
             data_driven_source_tag="halo",
             title_override=" ",                   # blank suppresses the built-in title
-            title_fontsize=FIG3_TITLE_FS,
-            panel_label_fontsize=BASE_FS - 2,
-            axis_label_fontsize=BASE_FS,
-            tick_labelsize=BASE_FS - 2,
+            title_fontsize=_fs("panel", FIG3_TITLE_FS),
+            panel_label_fontsize=_fs("panel", BASE_FS - 2),
+            axis_label_fontsize=_fs("label", BASE_FS),
+            tick_labelsize=_fs("tick", BASE_FS - 2),
             annotate_theory_guides=False,         # <- disables built-in EFT/Unitarity text
             include_deconvolution_ceiling=False,
             validity_fill_color=COL_EXCLUSION,
@@ -1406,7 +1629,7 @@ def f3_halo_constraints(out_dir: Path) -> Path:
             FIG3_TITLE_XY[0], _title_y, panel_title,
             transform=axes[i].transAxes,
             color=FIG3_TITLE_COLOR,
-            fontsize=FIG3_TITLE_FS,
+            fontsize=_text_fs("panel", panel_title, FIG3_TITLE_FS),
             fontweight=FIG3_TITLE_FONTWEIGHT,
             ha=FIG3_TITLE_HALIGN, va=FIG3_TITLE_VALIGN,
             zorder=40,
@@ -1419,7 +1642,7 @@ def f3_halo_constraints(out_dir: Path) -> Path:
             FIG3_EFT_LABEL_XY[0], FIG3_EFT_LABEL_XY[1], FIG3_EFT_LABEL_TEXT,
             transform=axes[i].transAxes,
             color=FIG3_EFT_LABEL_COLOR,
-            fontsize=FIG3_EFT_LABEL_FS,
+            fontsize=_text_fs("annotation", FIG3_EFT_LABEL_TEXT, FIG3_EFT_LABEL_FS),
             fontweight=FIG3_EFT_LABEL_FONTWEIGHT,
             ha="left", va="bottom",
             # Above everything: the wedge fill, the thermalisation hatch and
@@ -1441,7 +1664,7 @@ def f3_halo_constraints(out_dir: Path) -> Path:
             axes[i].text(
                 x_anchor, y_anchor, FIG3_UNITARITY_LABEL_TEXT,
                 color=FIG3_UNITARITY_LABEL_COLOR,
-                fontsize=FIG3_UNITARITY_LABEL_FS,
+                fontsize=_text_fs("annotation", FIG3_UNITARITY_LABEL_TEXT, FIG3_UNITARITY_LABEL_FS),
                 rotation=FIG3_UNITARITY_LABEL_ROT,
                 rotation_mode="anchor",
                 ha="center", va="bottom",
@@ -1567,7 +1790,7 @@ def f3_halo_constraints(out_dir: Path) -> Path:
     from matplotlib.colors import to_rgba as _to_rgba
     _band_of = {_to_rgba(FIG3_PROFILE_COLORS[_p]): _p for _p in _fig3_band}
     _tw = [_BandedHandle(_band_swatch(FIG3_PROFILE_COLORS[_band_of[_to_rgba(h.get_color())]]), h,
-                         h.get_label() + ", 68% band")
+                         h.get_label() + ", " + _band_text("68% band"))
            if hasattr(h, "get_color") and _to_rgba(h.get_color()) in _band_of else h
            for h in _tw]
     _by = {h.get_label(): h for h in _fig3_proxies}
@@ -1582,12 +1805,14 @@ def f3_halo_constraints(out_dir: Path) -> Path:
     # ordering above is built for exactly this: it splits the two long
     # "this work" labels across separate columns so none ends up half again as
     # tall as the others under column-major fill.
-    draw_bottom_grouped_legend(
+    _leg3 = draw_bottom_grouped_legend(
         fig, grouped, compact=True,
         base_fs=BASE_FS,
         y_anchor=FIG3_LEGEND_Y, ncol=3,
         compact_handles=_fig3_ordered,
+        legend_fontsize=_legend_fs([h.get_label() for h in _fig3_ordered], None) if _PAPER_STD else None,
     )
+    _keep_below_axes(fig, _leg3, 0.5)
 
     for _op, _vals in _fig3_reported.items():
         for _k, _v in sorted(_vals.items()):
@@ -1606,8 +1831,8 @@ def f3_halo_constraints(out_dir: Path) -> Path:
 
     stem = out_dir / "f3_halo_constraints"
     out_dir.mkdir(parents=True, exist_ok=True)
-    fig.savefig(str(stem) + ".pdf", bbox_inches="tight")
-    fig.savefig(str(stem) + ".png", dpi=220, bbox_inches="tight")
+    _stamp(fig)
+    _save_figure(fig, stem, "text")
     plt.close(fig)
     print(f"  wrote {_rel(stem)}.pdf")
     return stem.with_suffix(".pdf")
@@ -1637,6 +1862,7 @@ def f4_multi_dataset_overlay(out_dir: Path) -> Path:
     # spectrum and carry their own tag; the halo grids were unaffected.
     _md.DATASET_SUFFIX_OVERRIDE = {"igrb": EFT_IGRB_BOUNDARY_SUFFIX}
     _md.DRAW_UNITARITY     = DRAW_UNITARITY
+    _apply_headline(_md)
 
     # --- Propagate the master palette into make_multi_dataset_overlay --------
     # Fig 4 draws each dataset in a fixed colour from DATASET_STYLES. Force
@@ -1646,13 +1872,16 @@ def f4_multi_dataset_overlay(out_dir: Path) -> Path:
     for _ds_key, _ds_color in FIG4_DATASET_COLOURS.items():
         if _ds_key in _md.DATASET_STYLES:
             _md.DATASET_STYLES[_ds_key]["color"] = _ds_color
+    # The halo dataset is named "Halo" in the legend, matching the manuscript,
+    # which describes the posterior as the high-latitude halo component.
+    _md.DATASET_STYLES["halo"]["label"] = "Halo"
 
     n = len(FIG3_OPERATORS)  # same 3 representative operators as Fig 3
     operators = FIG3_OPERATORS
     ncols = 3
     nrows = 1
     fig, axes = plt.subplots(nrows, ncols,
-                             figsize=_figsize(FIG4_WIDTH, FIG4_HEIGHT),
+                             figsize=_fig_size("text", FIG4_WIDTH, FIG4_HEIGHT),
                              squeeze=False)
     axes = axes.ravel()
 
@@ -1690,14 +1919,16 @@ def f4_multi_dataset_overlay(out_dir: Path) -> Path:
             _assert_boundary_f_bin([r["path"] for r in records if r["dataset"] == _ds], _ds)
         hs = plot_overlay_panel(
             axes[i], op, records,
-            title_fontsize=BASE_FS + 1,
-            axis_label_fontsize=BASE_FS,
-            tick_labelsize=BASE_FS - 2,
-            annotate_fontsize=BASE_FS - 1,
+            title_fontsize=_fs("title", BASE_FS + 1),
+            axis_label_fontsize=_fs("label", BASE_FS),
+            tick_labelsize=_fs("tick", BASE_FS - 2),
+            annotate_fontsize=_fs("annotation", BASE_FS - 1),
             validity_line_color=COL_GUIDE,
             validity_fill_color=COL_EXCLUSION,
             validity_fill_alpha=0.30,
             validity_label_color=FIG4_EFT_LABEL_COLOR,
+            # With a member range the halo rho^2 contour is the band; its line is not drawn.
+            hide_datasets=("halo",) if _member_band_on() else (),
         )
         # 68% expected band on the halo contour; the curves sit at zorder 5.
         if _draw_expected_band(axes[i], op, _md.DATASET_STYLES["halo"]["color"], zorder=4.6):
@@ -1715,7 +1946,7 @@ def f4_multi_dataset_overlay(out_dir: Path) -> Path:
             FIG4_TITLE_XY[0], FIG4_TITLE_XY[1], _FIG4_TITLES.get(op, op),
             transform=axes[i].transAxes,
             color=FIG4_TITLE_COLOR,
-            fontsize=FIG4_TITLE_FS,
+            fontsize=_text_fs("panel", _FIG4_TITLES.get(op, op), FIG4_TITLE_FS),
             fontweight=FIG4_TITLE_FONTWEIGHT,
             ha=FIG4_TITLE_HALIGN, va=FIG4_TITLE_VALIGN,
             zorder=10,
@@ -1726,7 +1957,7 @@ def f4_multi_dataset_overlay(out_dir: Path) -> Path:
             FIG4_EFT_LABEL_XY[0], FIG4_EFT_LABEL_XY[1], FIG4_EFT_LABEL_TEXT,
             transform=axes[i].transAxes,
             color=FIG4_EFT_LABEL_COLOR,
-            fontsize=FIG4_EFT_LABEL_FS,
+            fontsize=_text_fs("annotation", FIG4_EFT_LABEL_TEXT, FIG4_EFT_LABEL_FS),
             fontweight=FIG4_EFT_LABEL_FONTWEIGHT,
             ha="left", va="bottom",
             zorder=10,
@@ -1747,7 +1978,7 @@ def f4_multi_dataset_overlay(out_dir: Path) -> Path:
                     axes[i].text(
                         x_anchor, y_anchor, FIG4_UNITARITY_LABEL_TEXT,
                         color=FIG4_UNITARITY_LABEL_COLOR,
-                        fontsize=FIG4_UNITARITY_LABEL_FS,
+                        fontsize=_text_fs("annotation", FIG4_UNITARITY_LABEL_TEXT, FIG4_UNITARITY_LABEL_FS),
                         rotation=FIG4_UNITARITY_LABEL_ROT,
                         rotation_mode="anchor",
                         ha="center", va="bottom",
@@ -1783,26 +2014,28 @@ def f4_multi_dataset_overlay(out_dir: Path) -> Path:
             _halo_prefix = _md.DATASET_STYLES["halo"]["label"]
             for _j, (_h, _l) in enumerate(zip(handles, labels)):
                 if _l.startswith(_halo_prefix):
-                    labels[_j] = _l + ", 68% expected band"
+                    labels[_j] = _l + ", " + _band_text("68% expected band")
                     handles[_j] = _BandedHandle(
                         _band_swatch(_md.DATASET_STYLES["halo"]["color"]), _h, labels[_j])
-        fig.legend(
+        _leg4 = fig.legend(
             handles, labels,
             loc="lower center", bbox_to_anchor=(0.5, FIG4_LEGEND_Y),
             ncol=min(FIG4_LEGEND_NCOL, len(handles)),
-            fontsize=BASE_FS - 1,
+            fontsize=_legend_fs(labels, BASE_FS - 1),
             handlelength=2.6, handletextpad=0.5, columnspacing=1.4,
             labelspacing=0.35, alignment="left", borderpad=0.5,
             **LEGEND_KW,
         )
+
+        _keep_below_axes(fig, _leg4, 0.5)
 
     fig.tight_layout(rect=[0.0, 0.20, 1.0, 0.97])
     fig.subplots_adjust(wspace=0.10, hspace=0.10)
 
     stem = out_dir / "f4_multi_dataset_overlay"
     out_dir.mkdir(parents=True, exist_ok=True)
-    fig.savefig(str(stem) + ".pdf", bbox_inches="tight")
-    fig.savefig(str(stem) + ".png", dpi=220, bbox_inches="tight")
+    _stamp(fig)
+    _save_figure(fig, stem, "text")
     plt.close(fig)
     print(f"  wrote {_rel(stem)}.pdf")
     return stem.with_suffix(".pdf")
@@ -1811,7 +2044,82 @@ def f4_multi_dataset_overlay(out_dir: Path) -> Path:
 # =============================================================================
 # FIG 5 -- §V: UV-completion parameter-space translations
 # =============================================================================
-def f5_uv_translation_bounds(out_dir: Path) -> Path:
+# Light-scalar bounds on the left panel (light_scalar=True only).
+FIG5_LS_COL_HINV = "#0B7285"     # teal, as the split-doublet curve on the right panel
+FIG5_LS_COL_BBN = "#6A3D9A"      # purple, the colour of the BBN region in the source compilation
+
+
+def _fig5_light_scalar_lines(ax, uv, gold, xmin, xmax, mchi_list, styles, split_legend=None):
+    """Mass-dependent ceilings on y_chiH and the BBN lower edge, with in-panel names.
+
+    Decays are treated consistently for each benchmark: the Standard Model decay modes of h'
+    below m_h' = 2 m_chi, h' -> chi chi above it (uv.light_scalar_ychiH_ceiling, scheme
+    "consistent"). The B(h -> invisible) line uses the Majorana width, matching the Majorana
+    grid from which the required coupling is built. The BBN edge assumes decays to Standard
+    Model particles and is drawn up to 2 max(m_chi).
+
+    split_legend: the colour of the required-coupling band. When given, the legend is drawn
+    below the figure as a key with one neutral line per benchmark (the line style is shared by
+    every curve of that benchmark), the band swatch and one entry per bound, instead of one
+    entry per gold curve. Used for the stand-alone dark-Higgs figure."""
+    m = np.unique(np.concatenate([np.logspace(np.log10(xmin), np.log10(xmax), 1400),
+                                  np.logspace(np.log10(0.025), np.log10(10.0), 1200),
+                                  np.array([2.0 * mc for mc in mchi_list]) * (1.0 - 1e-9),
+                                  np.array([2.0 * mc for mc in mchi_list])]))
+    m_bbn = m[m <= 2.0 * max(mchi_list)]
+    y_bbn = np.sqrt(4 * np.pi) * uv.light_scalar_bbn_floor(m_bbn)
+    y_hinv = uv.higgs_invisible_ychiH_max(min(mchi_list), majorana=True)
+    h = [ax.loglog(m, uv.light_scalar_ychiH_ceiling(m, mc, "consistent"), color=gold,
+                   lw=LINEWIDTH * 1.15, ls=styles[k % len(styles)], zorder=5)[0]
+         for k, mc in enumerate(mchi_list)]
+    h += [ax.axhline(y_hinv, color=FIG5_LS_COL_HINV, lw=LINEWIDTH * 1.15, ls="-", zorder=5),
+          ax.loglog(m_bbn, y_bbn, color=FIG5_LS_COL_BBN, lw=LINEWIDTH * 1.0, ls=(0, (1.0, 1.4)), zorder=5)[0]]
+    labels = [r"$\sqrt{4\pi}\,\sin\theta_{\max}$, $m_\chi=%s$" % (
+                  r"%g\,\mathrm{MeV}" % (mc * 1e3) if mc < 1.0 else r"%g\,\mathrm{GeV}" % mc)
+              for mc in mchi_list]
+    labels += [r"$h\to$ invisible", r"$\sqrt{4\pi}\,\sin\theta_{\min}$, BBN"]
+    if split_legend is not None:
+        from matplotlib.lines import Line2D
+        def _mlab(mc):
+            return (r"$m_\chi=%g\,\mathrm{MeV}$" % (mc * 1e3) if mc < 1.0
+                    else r"$m_\chi=%g\,\mathrm{GeV}$" % mc)
+        hk = [Line2D([0], [0], color=_ink("0.25"), lw=LINEWIDTH * 1.15, ls=styles[k % len(styles)])
+              for k in range(len(mchi_list))]
+        lk = [_mlab(mc) for mc in mchi_list]
+        hk.append(_band_swatch(split_legend))
+        lk.append("Required, this work")
+        hk += [Line2D([0], [0], color=gold, lw=LINEWIDTH * 1.15), h[len(mchi_list)], h[len(mchi_list) + 1]]
+        lk += [r"$\sqrt{4\pi}\,\sin\theta_{\max}$", r"$h\to$ invisible",
+               r"BBN, $\sqrt{4\pi}\,\sin\theta_{\min}$"]
+        fig = ax.figure
+        leg = fig.legend(hk, lk, loc="upper center", ncol=2,
+                         fontsize=_legend_fs(lk, ANNOT_FS - 1), handlelength=2.6, borderpad=0.35,
+                         labelspacing=0.3, handletextpad=0.45, columnspacing=1.2, **LEGEND_KW)
+        _keep_below_axes(fig, leg, 0.5)
+        return
+    # Below the axes: inside the panel every corner holds a curve or a label.
+    ax.legend(h, labels, loc="upper center", bbox_to_anchor=(0.5, -0.30), ncol=2,
+              fontsize=_legend_fs(labels, ANNOT_FS - 1), handlelength=2.4, borderpad=0.35, labelspacing=0.3,
+              handletextpad=0.45, columnspacing=1.0, **LEGEND_KW)
+
+
+def _fig5_light_scalar_gaps(uv, mchi_list, m_match, op):
+    """Print the onset and plateau gaps against each ceiling (log10 of required / ceiling)."""
+    for mc in mchi_list:
+        req = lambda x: float((mc / uv.V_EW) * uv.dark_higgs_bound(np.array([x]), m_chi_GeV=mc, operator=op)[0])
+        out = []
+        for lab, x in (("onset", m_match[mc]), ("1 TeV", 1e3)):
+            g = {k: np.log10(req(x) / float(uv.light_scalar_ychiH_ceiling(np.array([x]), mc, *a)[0]))
+                 for k, a in (("published", None), ("visible", ("visible",)), ("consistent", ("consistent",)),
+                              ("consistent+h->inv", ("consistent", True)))
+                 if a is not None}
+            g["published"] = np.log10(req(x) / (0.33 * np.sqrt(4 * np.pi)))
+            out.append(f"{lab} " + ", ".join(f"{k} {v:.2f}" for k, v in g.items()))
+        print(f"  [Fig5 left, light scalar] m_chi = {mc:g} GeV: " + "; ".join(out) + " dex")
+
+def f5_uv_translation_bounds(out_dir: Path, light_scalar: bool = False,
+                             stem_tag: str = "",
+                             source_note: str = "", split: bool = False) -> Path:
     """
     §V Fig 5: UV translation of the halo bound.
     Single panel (UPDATED 2026-07-17): dark-Higgs portal (sin theta, m_h')
@@ -1825,9 +2133,23 @@ def f5_uv_translation_bounds(out_dir: Path) -> Path:
     electroweak-doublet (higgsino-like) dipole panel: the halo dipole bound
     converted to mu = 2 c_M/Lambda against the one-loop doublet prediction.
     See §V.C/§V.D of the revised text and VERIFICATION_eft_realphoton_fix.md.
+
+    light_scalar=True draws the left panel against mass-dependent bounds on the
+    light scalar instead of the flat LHC (x) perturbativity line, and writes
+    f5_uv_translation_bounds_light_scalar.{pdf,png}: the ceiling
+    sqrt(4 pi) sin(theta)_max(m_h') for an h' decaying to SM particles and for one
+    decaying to chi chi, the B(h -> invisible) bound on y_chiH, and the BBN lower
+    edge of the mixing (make_uv_translation_bounds.light_scalar_*). The default
+    figure is unchanged.
+
+    split=True draws the two panels as two column-width figures instead of one text-width
+    figure: f5_dark_higgs_portal (with a key below it) and f6_ew_doublet_dipole (curves named
+    in the panel, no key). Neither carries a title or a source note, since each has its own
+    caption. Returns the dark-Higgs path.
     """
     import make_uv_translation_bounds as _uv
     _uv.BOUNDARY_SUFFIX = EFT_BOUNDARY_SUFFIX
+    _apply_headline(_uv)
     from make_uv_translation_bounds import (
         dark_higgs_bound,
         lhc_higgs_signal_strength,
@@ -1835,8 +2157,12 @@ def f5_uv_translation_bounds(out_dir: Path) -> Path:
         V_EW,
     )
 
-    fig, (ax_h, ax_d) = plt.subplots(
-        1, 2, figsize=_figsize(FIG5_WIDTH, _slide_height(FIG5_HEIGHT)))
+    if split:
+        fig, ax_h = plt.subplots(figsize=_fig_size("column", COL_W, FIG5_SPLIT_H_LEFT))
+        fig_d, ax_d = plt.subplots(figsize=_fig_size("column", COL_W, FIG5_SPLIT_H_RIGHT))
+    else:
+        fig, (ax_h, ax_d) = plt.subplots(
+            1, 2, figsize=_fig_size("text", FIG5_WIDTH, _slide_height(FIG5_HEIGHT)))
 
     def _mchi_legend(m_GeV: float) -> str:
         if m_GeV >= 1.0:
@@ -1882,6 +2208,8 @@ def f5_uv_translation_bounds(out_dir: Path) -> Path:
     # decade on slides so the label keeps its own clear band instead of being
     # pushed up into the hatching. Print keeps the published limits.
     _H_YMIN, _H_YMAX = 1e-2, 1e14
+    if light_scalar:
+        _H_YMIN = 1e-9      # room for the meson-decay ceilings and the BBN lower edge
     # Contact-limit validity floor, PER BENCHMARK. The heavy-mediator matching
     # of Eq. (dh_to_rayleigh) needs |t| << m_h'^2, and |t|_max ~ 2 m_chi
     # omega_max, so the onset is sqrt(2 m_chi omega_max) and depends on the
@@ -1911,9 +2239,17 @@ def f5_uv_translation_bounds(out_dir: Path) -> Path:
     # The full-height gold wash was dropped in the 2026-09-15 restyle: laid over
     # the grey contact-limit wash it turned the left third of the panel olive.
     # The hatched brush alone marks the excluded side of the ceiling.
-    ax_h.fill_between(_xspan, y_lhc_pert, y_lhc_pert * 14.0,
-                      facecolor="none", hatch="////", edgecolor=_gold_edge,
-                      lw=0.0, alpha=0.45, zorder=1)
+    if light_scalar:
+        # The B(h -> invisible) bound applies at every m_h', for both decay modes
+        # of h' and all three benchmarks, so the hatched brush runs along it.
+        y_hinv = _uv.higgs_invisible_ychiH_max(min(FIG5_MCHI_LIST), majorana=True)
+        ax_h.fill_between(_xspan, y_hinv, y_hinv * 14.0,
+                          facecolor="none", hatch="////", edgecolor=_gold_edge,
+                          lw=0.0, alpha=0.45, zorder=1)
+    else:
+        ax_h.fill_between(_xspan, y_lhc_pert, y_lhc_pert * 14.0,
+                          facecolor="none", hatch="////", edgecolor=_gold_edge,
+                          lw=0.0, alpha=0.45, zorder=1)
 
     # --- Heavy-mediator matching validity: m_h' < 5 GeV -------------------
     # Below m_h' ~ 5 GeV the mediator is no longer heavy compared to the
@@ -1933,12 +2269,23 @@ def f5_uv_translation_bounds(out_dir: Path) -> Path:
                             f"  ({_M_MATCH[_m_chi]:.1f} GeV)"))
         # Named on the line itself, in the gap between the gold ceiling and the
         # required-coupling curve, instead of a legend row per benchmark.
-        ax_h.text(_M_MATCH[_m_chi] * 1.10, 2.0e3, _mchi_legend(_m_chi),
-                  rotation=90, ha="left", va="center", fontsize=ANNOT_FS - 1.5,
-                  color=_ink("0.30"), zorder=6)
+        # Paper style with the light-scalar bounds: horizontal, in a staircase in
+        # the empty strip under the h -> invisible line, each label starting just
+        # right of its own line (a rotated label would be read as an axis label
+        # by the size check). Otherwise along the line, as before.
+        _flat = _PAPER_STD and light_scalar
+        if split:
+            continue    # the key below the figure names the benchmarks by line style
+        ax_h.text(_M_MATCH[_m_chi] * 1.10, 10.0 ** (-4.0 - 2.0 * _k) if _flat else 2.0e3,
+                  _mchi_legend(_m_chi),
+                  rotation=0 if _flat else 90, ha="left", va="center",
+                  fontsize=_text_fs("annotation", _mchi_legend(_m_chi), ANNOT_FS - 1.5),
+                  color=_ink("0.30"), zorder=6,
+                  bbox=dict(boxstyle="round,pad=0.10", fc=_ink("white"), ec="none", alpha=0.85)
+                  if _flat else None)
     ax_h.text(1.4e-3, 2.2e12, "contact-limit extrapolation",
               ha="left", va="center",
-              color=_ink("0.30"), fontsize=ANNOT_FS - 1, zorder=6,
+              color=_ink("0.30"), fontsize=_fs("annotation", ANNOT_FS - 1), zorder=6,
               bbox=dict(boxstyle="round,pad=0.15", fc=_ink("white"), ec="none", alpha=0.70))
 
     # One colour for every "this work" curve -- cols[5], the same halo colour
@@ -1954,6 +2301,7 @@ def f5_uv_translation_bounds(out_dir: Path) -> Path:
     _DH_OP, _DH_BAND_KEY = "rayleigh_even", "rayleigh_even_majorana"
     _MCHI_COLORS = [cols[5]] * len(FIG5_MCHI_LIST)
     _band_dh = _expected_band(_DH_BAND_KEY)
+    _band_only_dh = _member_band_on() and _band_dh is not None
     _y_curves = {}
     for _k, _m_chi in enumerate(FIG5_MCHI_LIST):
         _y_chiH = (_m_chi / V_EW) * dark_higgs_bound(m_hp, m_chi_GeV=_m_chi, operator=_DH_OP)
@@ -1964,11 +2312,17 @@ def f5_uv_translation_bounds(out_dir: Path) -> Path:
         # rather than as a resonance with a quotable height.
         _y_plot = np.where(np.isfinite(_y_chiH), np.minimum(_y_chiH, _H_YMAX), _H_YMAX)
         _ls = _MCHI_STYLES[_k % len(_MCHI_STYLES)]
-        ax_h.loglog(
-            m_hp, _y_plot, color=_MCHI_COLORS[_k],
-            lw=LINEWIDTH * 1.3, ls=_ls, alpha=1.0, zorder=4,
-            label=fr"This work, {_mchi_legend(_m_chi)}",
-        )
+        if _band_only_dh:
+            # The band is the result: the central curve is not drawn. The axes are
+            # set log-log by the first call below.
+            ax_h.set_xscale("log")
+            ax_h.set_yscale("log")
+        else:
+            ax_h.loglog(
+                m_hp, _y_plot, color=_MCHI_COLORS[_k],
+                lw=LINEWIDTH * 1.3, ls=_ls, alpha=1.0, zorder=4,
+                label=fr"This work, {_mchi_legend(_m_chi)}",
+            )
         # 68% expected band, carried through the matching: y_chiH ~ Lambda_R^-3,
         # so the LOWER Lambda edge is the UPPER coupling edge. Band edges are
         # interpolated in log-log at this benchmark's own m_chi and scaled off the
@@ -1983,30 +2337,44 @@ def f5_uv_translation_bounds(out_dir: Path) -> Path:
             _lo_R = float(_fig3_rescale_lambda(_lo_R, _DH_BAND_KEY)[0])
             _hi_R = float(_fig3_rescale_lambda(_hi_R, _DH_BAND_KEY)[0])
             with np.errstate(invalid="ignore"):
-                ax_h.fill_between(m_hp, np.minimum(_y_plot * (_lam_R / _hi_R) ** 3, _H_YMAX),
-                                  np.minimum(_y_plot * (_lam_R / _lo_R) ** 3, _H_YMAX),
+                _y_lo_edge = np.minimum(_y_plot * (_lam_R / _hi_R) ** 3, _H_YMAX)
+                _y_hi_edge = np.minimum(_y_plot * (_lam_R / _lo_R) ** 3, _H_YMAX)
+                ax_h.fill_between(m_hp, _y_lo_edge, _y_hi_edge,
                                   color=_MCHI_COLORS[_k], alpha=EXPECTED_BAND_ALPHA, lw=0, zorder=3.9)
+                if _band_only_dh:
+                    # A line on each edge, in the benchmark's line style.
+                    for _edge in (_y_lo_edge, _y_hi_edge):
+                        ax_h.plot(m_hp, _edge, color=_MCHI_COLORS[_k], lw=MEMBER_BAND_EDGE_LW,
+                                  ls=_ls, zorder=4)
             print(f"  [Fig5 left] m_chi = {_m_chi:g} GeV: Lambda_R = {_lam_R:.4f} GeV; 68% band on y_chiH "
                   f"x{(_lam_R / _hi_R) ** 3:.3f} to x{(_lam_R / _lo_R) ** 3:.3f} "
                   f"({3 * np.log10(_hi_R / _lo_R):.3f} dex)")
 
-    ax_h.axhline(y_lhc_pert, color=_gold_edge, lw=LINEWIDTH * 1.25, ls="-", zorder=5)
+    if light_scalar:
+        _fig5_light_scalar_lines(ax_h, _uv, _gold_edge, _H_XMIN, _H_XMAX, FIG5_MCHI_LIST, _MCHI_STYLES,
+                                 split_legend=_MCHI_COLORS[0] if split else None)
+    else:
+        ax_h.axhline(y_lhc_pert, color=_gold_edge, lw=LINEWIDTH * 1.25, ls="-", zorder=5)
     ax_h.axhline(y_pert, color=_gold_edge, lw=LINEWIDTH * 0.9, ls=":", zorder=5)
     ax_h.text(2.2e3, y_pert * 1.25, r"$\sqrt{4\pi}$", color=FIG5_DH_LABEL_COLOR,
-              fontsize=ANNOT_FS - 1, ha="right", va="bottom", zorder=10,
+              fontsize=_text_fs("annotation", r"$\sqrt{4\pi}$", ANNOT_FS - 1), ha="right", va="bottom", zorder=10,
               bbox=dict(boxstyle="round,pad=0.10", fc=_ink("white"), ec="none", alpha=0.85))
-    ax_h.text(1.5e-3, 3.0e8, r"Required $y_{\chi H}$ (this work, 68% band)",
-              color=_MCHI_COLORS[0], fontsize=ANNOT_FS, fontweight="bold",
-              ha="left", va="center", zorder=10,
-              bbox=dict(boxstyle="round,pad=0.12", fc=_ink("white"), ec="none", alpha=0.80))
+    _req_txt = r"Required $y_{\chi H}$ (this work, " + _band_text("68% band") + ")"
+    if not split:
+        ax_h.text(1.5e-3, 3.0e8, _req_txt,
+                  color=_MCHI_COLORS[0], fontsize=_text_fs("annotation", _req_txt, ANNOT_FS), fontweight="bold",
+                  ha="left", va="center", zorder=10,
+                  bbox=dict(boxstyle="round,pad=0.12", fc=_ink("white"), ec="none", alpha=0.80))
 
     ax_h.set_xlim(_H_XMIN, _H_XMAX)
     ax_h.set_ylim(_H_YMIN, _H_YMAX)
-    ax_h.set_yticks([1e-2, 1e0, 1e2, 1e4, 1e6, 1e8, 1e10, 1e12, 1e14])
-    ax_h.set_xlabel(r"$m_{h'}$ [GeV]", fontsize=BASE_FS)
-    ax_h.set_ylabel(r"$y_{\chi H}=y_\chi\,|\sin\theta|$", fontsize=BASE_FS)
-    ax_h.set_title(r"Dark-Higgs portal", fontsize=BASE_FS + 1)
-    ax_h.tick_params(labelsize=BASE_FS - 2)
+    ax_h.set_yticks([1e-2, 1e0, 1e2, 1e4, 1e6, 1e8, 1e10, 1e12, 1e14] if not light_scalar
+                    else [1e-8, 1e-5, 1e-2, 1e1, 1e4, 1e7, 1e10, 1e13])
+    ax_h.set_xlabel(r"$m_{h\prime}$ [GeV]", fontsize=_fs("label", BASE_FS))
+    ax_h.set_ylabel(r"$y_{\chi H}=y_\chi\,|\sin\theta|$", fontsize=_fs("label", BASE_FS))
+    if not split:
+        ax_h.set_title(r"Dark-Higgs portal", fontsize=_fs("title", BASE_FS + 1))
+    ax_h.tick_params(labelsize=_fs("tick", BASE_FS - 2))
     ax_h.grid(True, which="major", alpha=0.18)
 
     # --- Region annotations (y_{chi H} plane) ---
@@ -2026,18 +2394,21 @@ def f5_uv_translation_bounds(out_dir: Path) -> Path:
     # instead: it still sits inside the shaded excluded region it names.
     _excl_y = (2.5e2 / 10.0 ** (2.0 * (ANNOT_FS / _PRINT_ANNOT_FS - 1.0))
                if not _SLIDE else 3.0e12)
+    if light_scalar:
+        _excl_y = 6.0e-2    # inside the hatched band above the h -> invisible bound
     ax_h.text(2.2e3, _excl_y, "Excluded",
-              color=FIG5_DH_LABEL_COLOR, fontsize=FIG5_DH_LABEL_FS,
+              color=FIG5_DH_LABEL_COLOR, fontsize=_fs("annotation", FIG5_DH_LABEL_FS),
               fontweight="bold", ha="right", va="center", zorder=10,
               bbox=dict(boxstyle="round,pad=0.18", fc=_ink("white"), ec="none", alpha=0.72))
     # Centred in the clear strip below the gold ceiling -- 0.30 on the print
     # axis, and the geometric middle of the extra decade the slide axis opens
     # up below it.
     _lhc_label_y = 0.12
-    ax_h.text(1.4e-3, _lhc_label_y,
-              fr"LHC $\otimes$ pert.: $y_{{\chi H}}\leq{y_lhc_pert:.1f}$",
-              color=FIG5_DH_LABEL_COLOR, fontsize=FIG5_DH_LABEL_FS,
-              fontweight="bold", ha="left", va="center", zorder=10)
+    if not light_scalar:
+        _lhc_txt = fr"LHC $\otimes$ pert.: $y_{{\chi H}}\leq{y_lhc_pert:.1f}$"
+        ax_h.text(1.4e-3, _lhc_label_y, _lhc_txt,
+                  color=FIG5_DH_LABEL_COLOR, fontsize=_text_fs("annotation", _lhc_txt, FIG5_DH_LABEL_FS),
+                  fontweight="bold", ha="left", va="center", zorder=10)
 
     # The headline number: how far the required coupling sits above anything
     # achievable. Computed here rather than hard-coded, so it cannot go stale.
@@ -2048,16 +2419,19 @@ def f5_uv_translation_bounds(out_dir: Path) -> Path:
     _y_gap_hi = min(float((_m / V_EW) * dark_higgs_bound(np.array([_x_gap]), m_chi_GeV=_m,
                                                          operator=_DH_OP)[0])
                     for _m in FIG5_MCHI_LIST)
-    _decades = np.log10(_y_gap_hi / y_lhc_pert)
+    _y_gap_lo = y_hinv if light_scalar else y_lhc_pert
+    _decades = np.log10(_y_gap_hi / _y_gap_lo)
     print(f"  [Fig5 left] gap at m_h' = {_x_gap:g} GeV to the lowest curve: {_decades:.2f} dex")
-    ax_h.annotate("", xy=(_x_gap, _y_gap_hi), xytext=(_x_gap, y_lhc_pert),
+    if light_scalar:
+        _fig5_light_scalar_gaps(_uv, FIG5_MCHI_LIST, _M_MATCH, _DH_OP)
+    ax_h.annotate("", xy=(_x_gap, _y_gap_hi), xytext=(_x_gap, _y_gap_lo),
                   arrowprops=dict(arrowstyle="<->", color=_ink("0.25"), lw=1.1,
                                   shrinkA=0, shrinkB=0), zorder=7)
     # Horizontal, in dex (house style for a logarithmic offset). The rotated
     # "decades" tag it replaces ran along the arrow and crowded it.
-    ax_h.text(_x_gap * 1.5, 10.0 ** (0.5 * np.log10(y_lhc_pert * _y_gap_hi) + 0.8),
+    ax_h.text(_x_gap * 1.5, 10.0 ** (0.5 * np.log10(_y_gap_lo * _y_gap_hi) + 0.8),
               fr"$\gtrsim{np.floor(_decades):.0f}$ dex",   # floor, not round: a lower bound
-              color=_ink("0.15"), fontsize=ANNOT_FS, fontweight="bold",
+              color=_ink("0.15"), fontsize=_fs("annotation", ANNOT_FS), fontweight="bold",
               ha="left", va="center", zorder=10,
               bbox=dict(boxstyle="round,pad=0.15", fc=_ink("white"), ec="none", alpha=0.80))
     # No legend: the curve, the onsets and both gold lines are named in-panel.
@@ -2072,7 +2446,15 @@ def f5_uv_translation_bounds(out_dir: Path) -> Path:
     draw_ew_doublet_panel(ax_d, base_fs=BASE_FS, linewidth=LINEWIDTH, col_coll=cols[3], col_this=cols[5],
                           mu_band=_band_mu, direct_labels=True,
                           col_cmb="#D9600B",    # the Fig. 3 cosmology orange, darkened for white
-                          col_dd="#A88400")     # the Fig. 3 direct-detection yellow, darkened for white
+                          col_dd="#A88400",     # the Fig. 3 direct-detection yellow, darkened for white
+                          band_edge_lw=MEMBER_BAND_EDGE_LW if _member_band_on() else None,
+                          sizes=dict(label=_fs("label", None), title=_fs("title", None),
+                                     tick=_fs("tick", None), legend=_fs("legend", None),
+                                     annotation=_fs("annotation", None),
+                                     annotation_math=_text_fs("annotation", "$m_\\chi$", None),
+                                     rotated=_text_fs("annotation", "$m_\\chi$", None))
+                          if _PAPER_STD else None,
+                          mass_label_rotation=0 if _PAPER_STD else 90)
 
     # 2026-08-07: the right legend grew from three entries to six (CMB +
     # direct-detection overlays), and both legends are single-column so neither
@@ -2089,10 +2471,144 @@ def f5_uv_translation_bounds(out_dir: Path) -> Path:
     # the axes -- see the note there, and the 2026-08-07 note: shrinking this
     # axes is exactly what collided "Excluded" with "decades" last time.
     # No bottom legend strip since the 2026-09-15 restyle, so no reserved band.
+    if split:
+        ax_d.set_title("")
+        # At column width the one-line doublet label runs on to its own curve, so it is
+        # set on two lines, clear of the curve and of the direct-detection label below.
+        for _t in ax_d.texts:
+            if _t.get_text().startswith("EW doublet"):
+                _t.set_text("EW doublet\n" + r"$\mu\sim eg^{2}/64\pi^{2}m_\chi$")
+                _t.set_position((1.25, 1.6e-6))
+                _t.set_bbox(None)    # no white box: at this width it would nick the curve
+                _t.set_linespacing(1.15)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        paths = []
+        for _f, _name in ((fig, "f5_dark_higgs_portal"), (fig_d, "f6_ew_doublet_dipole")):
+            _f.tight_layout()
+            _s = out_dir / (_name + stem_tag)
+            _stamp(_f)
+            _save_figure(_f, _s, "column")
+            plt.close(_f)
+            print(f"  wrote {_rel(_s)}.pdf")
+            paths.append(_s.with_suffix(".pdf"))
+        return paths[0]
+
     fig.tight_layout()
     fig.subplots_adjust(wspace=0.24)
+    if source_note:
+        _note = fig.text(0.5, -0.02, source_note, ha="center", va="top",
+                         fontsize=_text_fs("annotation", source_note, ANNOT_FS - 1))
+        _keep_below_axes(fig, _note, 0.5)
 
-    stem = out_dir / "f5_uv_translation_bounds"
+    stem = out_dir / ("f5_uv_translation_bounds_light_scalar" if light_scalar
+                      else "f5_uv_translation_bounds")
+    stem = stem.with_name(stem.name + stem_tag)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    _stamp(fig)
+    _save_figure(fig, stem, "text")
+    plt.close(fig)
+    print(f"  wrote {_rel(stem)}.pdf")
+    return stem.with_suffix(".pdf")
+
+
+# =============================================================================
+# Optional: co-spatial attenuation and transport contours (not built by default)
+# =============================================================================
+TRANSPORT_PROFILE = "pixelwise_global_rho2"
+# (boundary model kind, legend label, colour, linestyle). The mean-column
+# attenuation contour is the reference and is drawn only from a file that used
+# the co-spatial column.
+TRANSPORT_ARMS = [
+    ("raw_attenuation",     r"Attenuation, mean column",                   COL_THIS_WORK, "-"),
+    ("attenuation_exact",   r"Attenuation, column distribution",           COL_THIS_WORK, "--"),
+    ("transport",           r"Transport, all orders",                      COL_FOLLOWUP,  "-"),
+    ("transport_aboveband", r"Transport, with sources above the fit band", COL_FOLLOWUP,  "--"),
+]
+
+
+def _transport_boundary(path: Path):
+    """(mchi, lambda_plot) of one boundary file, or None if absent / not co-spatial."""
+    if not path.exists():
+        return None
+    d = np.load(path, allow_pickle=True)
+    if "column_model" in d.files and str(d["column_model"]) != "cospatial":
+        print(f"  [skip] {path.name}: column_model={d['column_model']}, not the co-spatial column")
+        return None
+    order = np.argsort(d["mchi_GeV"])
+    return (np.asarray(d["mchi_GeV"], float)[order], np.asarray(d["lambda_plot_GeV"], float)[order])
+
+
+def fx_transport_contours(out_dir: Path, *, suffix: str, boundary_dir: Path) -> Path:
+    """Halo 90% CL contours with the co-spatial column distribution and all-order transport.
+
+    Top row: the contours for the three Fig. 3 operators. Bottom row: each arm
+    relative to the reference contour (mean-column attenuation when its file is
+    present and used the co-spatial column, otherwise the attenuation arm with
+    the column distribution), in dex. An arm whose file is missing is left out.
+    """
+    from matplotlib.ticker import NullFormatter
+    from make_paper_style_operator_overlays import PANEL_CONFIGS
+
+    titles = {
+        "dipole_magnetic":        "Magnetic Dipole (Dirac)\n(dim-5)",
+        "rayleigh_full_majorana": "Rayleigh Full (Majorana)\n(dim-7)",
+        "scalar_rayleigh":        "Rayleigh (Scalar)\n(dim-6)",
+    }
+    fig, axes = plt.subplots(2, len(FIG3_OPERATORS), figsize=_figsize(FIG4_WIDTH, 5.2), squeeze=False,
+                             gridspec_kw=dict(height_ratios=[2.2, 1.0]), sharex="col")
+    drawn: dict[str, Line2D] = {}
+    for col, op_key in enumerate(FIG3_OPERATORS):
+        cfg = PANEL_CONFIGS[op_key]
+        maj = "_majorana" if cfg["majorana"] else ""
+        curves = {}
+        for kind, label, colour, ls in TRANSPORT_ARMS:
+            path = boundary_dir / (f"mcmc_{TRANSPORT_PROFILE}_halo_{kind}_{cfg['dm_type']}_"
+                                   f"{cfg['operator']}{maj}{suffix}_90cl.npz")
+            c = _transport_boundary(path)
+            if c is None:
+                continue
+            curves[kind] = c
+            (line,) = axes[0, col].loglog(c[0], c[1], color=colour, ls=ls, lw=LINEWIDTH, label=label)
+            drawn.setdefault(label, line)
+        ref_kind = "raw_attenuation" if "raw_attenuation" in curves else "attenuation_exact"
+        ref_label = {k: lab for k, lab, _, _ in TRANSPORT_ARMS}[ref_kind]
+        if ref_kind in curves:
+            ref_m, ref_l = curves[ref_kind]
+            for kind, label, colour, ls in TRANSPORT_ARMS:
+                if kind not in curves or kind == ref_kind:
+                    continue
+                m, lam = curves[kind]
+                inside = (ref_m >= m.min()) & (ref_m <= m.max())
+                shift = (np.interp(np.log10(ref_m[inside]), np.log10(m), np.log10(lam))
+                         - np.log10(ref_l[inside]))
+                axes[1, col].semilogx(ref_m[inside], shift, color=colour, ls=ls, lw=LINEWIDTH)
+        axes[1, col].axhline(0.0, color=COL_GUIDE, lw=0.8)
+        axes[0, col].set_xscale("log")
+        axes[0, col].set_yscale("log")
+        axes[0, col].yaxis.set_minor_formatter(NullFormatter())
+        axes[1, col].set_xscale("log")
+        axes[0, col].set_title(titles.get(op_key, op_key), fontsize=BASE_FS + 1)
+        axes[0, col].grid(True, which="both", alpha=0.25)
+        axes[1, col].grid(True, which="both", alpha=0.25)
+        axes[1, col].set_xlabel(r"$m_\chi$ [GeV]", fontsize=BASE_FS)
+        axes[1, col].set_xlim(1e-6, 1e8)
+        if col == 0:
+            axes[0, col].set_ylabel(r"$\Lambda/(c^{1/n} f_{\rm scat}^{1/p})$ [GeV]", fontsize=BASE_FS)
+            axes[1, col].set_ylabel(r"shift [dex]", fontsize=BASE_FS)
+        else:
+            axes[0, col].tick_params(axis="y", labelleft=False)
+            axes[1, col].tick_params(axis="y", labelleft=False)
+        for ax in axes[:, col]:
+            ax.tick_params(labelsize=BASE_FS - 2)
+    if not drawn:
+        plt.close(fig)
+        raise SystemExit(f"--transport-contours: no boundary files for suffix {suffix!r} in {boundary_dir}")
+    fig.legend(list(drawn.values()), list(drawn.keys()), loc="lower center", bbox_to_anchor=(0.5, 0.0),
+               ncol=2, fontsize=BASE_FS - 1, handlelength=2.6,
+               title=f"Lower row: shift in $\\Lambda$ relative to {ref_label.lower()}", title_fontsize=BASE_FS - 1,
+               **LEGEND_KW)
+    fig.tight_layout(rect=[0.0, 0.14, 1.0, 1.0])
+    stem = out_dir / "fx_transport_contours"
     out_dir.mkdir(parents=True, exist_ok=True)
     fig.savefig(str(stem) + ".pdf", bbox_inches="tight")
     fig.savefig(str(stem) + ".png", dpi=220, bbox_inches="tight")
@@ -2113,15 +2629,55 @@ FIGS = {
 }
 
 
+def _build(args):
+    """Build the figures selected by the parsed options. Returns the PDF paths."""
+    made = []
+    for n in args.only:
+        print(f"\n=== fig {n} ===")
+        made.append(FIGS[n](args.out_dir))
+
+    if args.fig5_light_scalar:
+        print("\n=== fig 5, light-scalar bounds ===")
+        made.append(f5_uv_translation_bounds(args.out_dir, light_scalar=True))
+
+    if args.fig5_light_scalar_na62_envelope:
+        print("\n=== fig 5, light-scalar bounds, NA62 envelope of 2021 and 2025 ===")
+        import make_uv_translation_bounds as _uv_env
+        with _uv_env.na62_envelope_sources():
+            made.append(f5_uv_translation_bounds(
+                args.out_dir, light_scalar=True, stem_tag="_na62_envelope",
+                source_note=r"NA62 curve: stronger of Refs. arXiv:2103.15389 (2021) and arXiv:2507.17286 (2025) at each mass"))
+    if args.fig5_split:
+        print("\n=== figs 5 and 6, light-scalar bounds, NA62 envelope, as two column-width figures ===")
+        import make_uv_translation_bounds as _uv_split
+        with _uv_split.na62_envelope_sources():
+            made.append(f5_uv_translation_bounds(args.out_dir, light_scalar=True, split=True))
+    if args.fig5_light_scalar_na62_2025:
+        print("\n=== fig 5, light-scalar bounds, NA62 2025 tables ===")
+        import make_uv_translation_bounds as _uv_na62
+        with _uv_na62.na62_2025_sources():
+            made.append(f5_uv_translation_bounds(args.out_dir, light_scalar=True, stem_tag="_na62_2025"))
+
+    if args.transport_contours:
+        print("\n=== transport contours ===")
+        made.append(fx_transport_contours(
+            args.out_dir,
+            suffix=EFT_BOUNDARY_SUFFIX if args.transport_suffix is None else args.transport_suffix,
+            boundary_dir=args.transport_dir if args.transport_dir is not None
+            else _HERE / "constraint_boundaries"))
+    return made
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     ap.add_argument(
-        "--only", type=int, nargs="+", choices=sorted(FIGS),
+        "--only", type=int, nargs="*", choices=sorted(FIGS),
         default=sorted(FIGS),
-        help="Subset of figures to build. Default: all.",
+        help="Subset of figures to build. Default: all. '--only' with no numbers builds none "
+             "(use it with --transport-contours to build that figure alone).",
     )
     ap.add_argument(
         "--out-dir", type=Path, default=DEFAULT_OUT_DIR,
@@ -2129,10 +2685,96 @@ def main(argv=None):
     )
     ap.add_argument(
         "--copy-to", type=Path, default=None,
-        help="Optional additional destination (e.g. Overleaf paper_plots dir).",
+        help="Optional additional destination (e.g. a manuscript figure folder).",
+    )
+    ap.add_argument(
+        "--transport-contours", action="store_true",
+        help="Also build fx_transport_contours: the halo contours with the co-spatial column "
+             "distribution and all-order transport (boundary files written by "
+             "make_data_driven_scattering_limits.py --arms ...). Off by default; the figures "
+             "above are unchanged.",
+    )
+    ap.add_argument(
+        "--fig5-light-scalar", action="store_true",
+        help="Also build f5_uv_translation_bounds_light_scalar: Fig. 5 with mass-dependent "
+             "bounds on the light scalar in the left panel. Off by default; Fig. 5 itself is "
+             "unchanged.",
+    )
+    ap.add_argument(
+        "--fig5-light-scalar-na62-2025", action="store_true",
+        help="Also build f5_uv_translation_bounds_light_scalar_na62_2025: the light-scalar Fig. 5 with "
+             "the NA62 2025 tables (arXiv:2507.17286 v2) in place of the 2021 curve. A candidate for "
+             "review; off by default and independent of --fig5-light-scalar.",
+    )
+    ap.add_argument(
+        "--fig5-light-scalar-na62-envelope", action="store_true",
+        help="Also build f5_uv_translation_bounds_light_scalar_na62_envelope: the light-scalar Fig. 5 with "
+             "the stronger of the NA62 2021 (arXiv:2103.15389) and 2025 (arXiv:2507.17286 v2) curves at "
+             "each mass. A candidate for review; off by default.",
+    )
+    ap.add_argument(
+        "--fig5-split", action="store_true",
+        help="Also build f5_dark_higgs_portal and f6_ew_doublet_dipole: the two panels of the "
+             "light-scalar Fig. 5 with the NA62 envelope, each as its own column-width figure.",
+    )
+    ap.add_argument(
+        "--transport-suffix", default=None,
+        help="Boundary-file tag for --transport-contours (default: EFT_BOUNDARY_SUFFIX).",
+    )
+    ap.add_argument(
+        "--transport-dir", type=Path, default=None,
+        help="Folder holding those boundary files (default: constraint_boundaries/).",
+    )
+    ap.add_argument(
+        "--headline-kind", default=None,
+        help="Draw the halo contour of this arm (e.g. transport_aboveband) as 'this work' in "
+             "Figs. 2-5 instead of raw_attenuation. Default (unset, or EFT_HEADLINE_KIND): "
+             "raw_attenuation, figures unchanged. Expected bands are not drawn with this option.",
+    )
+    ap.add_argument(
+        "--headline-dir", type=Path, default=None,
+        help="Folder holding the headline boundary files (default: constraint_boundaries/).",
+    )
+    ap.add_argument(
+        "--headline-suffix", default=None,
+        help="Boundary-file tag of the headline files (default: EFT_BOUNDARY_SUFFIX).",
+    )
+    ap.add_argument(
+        "--headline-mark", default=None,
+        help="Text stamped above Figs. 2-5 built with --headline-kind.",
+    )
+    ap.add_argument(
+        "--band-suffix", nargs="+", default=None, metavar="[FOLDER::]TAG",
+        help="Shade the range of the headline-arm halo contours of these boundary-file tags (one per "
+             "foreground model, each optionally with its own folder as FOLDER::TAG) on the mass nodes "
+             "they share, in Figs. 2-5 (rho^2 curve only). "
+             "Needs --headline-kind. The stored expected bands are not drawn. Default: off, "
+             "figures unchanged.",
+    )
+    ap.add_argument(
+        "--band-dir", type=Path, default=None,
+        help="Folder holding the --band-suffix files (default: the --headline-dir folder).",
+    )
+    ap.add_argument(
+        "--band-label", default=None,
+        help="Legend wording for the band, e.g. 'range over four foreground models'.",
     )
     add_style_argument(ap)
     args = ap.parse_args(argv)
+    if args.headline_kind is not None:
+        _HEADLINE["kind"] = args.headline_kind
+    if args.headline_dir is not None:
+        _HEADLINE["dir"] = str(args.headline_dir)
+    if args.headline_suffix is not None:
+        _HEADLINE["suffix"] = args.headline_suffix
+    if args.headline_mark is not None:
+        _HEADLINE["mark"] = args.headline_mark
+    if args.band_suffix is not None:
+        _MEMBER_BAND["suffixes"] = list(args.band_suffix)
+    if args.band_dir is not None:
+        _MEMBER_BAND["dir"] = str(args.band_dir)
+    if args.band_label is not None:
+        _MEMBER_BAND["label"] = args.band_label
 
     print(f"[make_paper_results_figures] out_dir = {args.out_dir}")
     if args.copy_to is not None:
@@ -2142,10 +2784,12 @@ def main(argv=None):
     print(f"[make_paper_results_figures] style   = {style}")
     _apply_paper_style(style)
 
-    made = []
-    for n in args.only:
-        print(f"\n=== fig {n} ===")
-        made.append(FIGS[n](args.out_dir))
+    # Paper style: maths scripts at PAPER_MATH_SCRIPT_RATIO of their base size for
+    # every figure drawn and saved below.
+    _scripts = (paper_mathtext_shrink(PAPER_MATH_SCRIPT_RATIO) if _PAPER_STD
+                else contextlib.nullcontext())
+    with _scripts:
+        made = _build(args)
 
     if args.copy_to is not None:
         args.copy_to.mkdir(parents=True, exist_ok=True)

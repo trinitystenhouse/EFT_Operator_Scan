@@ -1,0 +1,8 @@
+
+# Local test and bytecode artefacts
+__pycache__/
+*.pyc
+.coverage
+
+# w(theta) cache written by core/roi_recovery.py on first use (rebuilt in ~20 s)
+constraint_boundaries/roi_recovery_halo*.npz

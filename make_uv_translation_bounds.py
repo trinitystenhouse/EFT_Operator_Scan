@@ -38,6 +38,7 @@ adds a --only 6 dispatch that just forwards its geometry args.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import sys
 from pathlib import Path
@@ -117,6 +118,11 @@ G_STAR  = 1.0            # generic dark-sector gauge coupling for the translatio
 # generation -- Fig. 5 came out byte-identical and that looked like "Fig. 5
 # does not use the boundary grids" rather than "the suffix was ignored".
 BOUNDARY_SUFFIX = "_profnorm"
+# Optional separate location, tag and arm for the halo contour that Fig. 5 (left)
+# and (right) read (defaults: the same directory and tag, raw_attenuation).
+HALO_BOUNDARY_DIR = None
+HALO_BOUNDARY_SUFFIX = None
+HALO_MODEL_KIND = "raw_attenuation"
 
 
 def _load_halo_lambda(operator_key: str, dm_type: str,
@@ -125,9 +131,11 @@ def _load_halo_lambda(operator_key: str, dm_type: str,
     """Return the (m_chi, Lambda) 90 %CL boundary produced by the pixelwise
     halo pipeline for the named operator."""
     tag_maj = "_majorana" if majorana else ""
-    fname = (f"mcmc_{profile}_halo_raw_attenuation_"
-             f"{dm_type}_{operator_key}{tag_maj}{BOUNDARY_SUFFIX}_90cl.npz")
-    path = BOUNDARY_DIR / fname
+    suffix = BOUNDARY_SUFFIX if HALO_BOUNDARY_SUFFIX is None else HALO_BOUNDARY_SUFFIX
+    folder = BOUNDARY_DIR if HALO_BOUNDARY_DIR is None else Path(HALO_BOUNDARY_DIR)
+    fname = (f"mcmc_{profile}_halo_{HALO_MODEL_KIND}_"
+             f"{dm_type}_{operator_key}{tag_maj}{suffix}_90cl.npz")
+    path = folder / fname
     if not path.exists():
         raise FileNotFoundError(f"boundary file not found: {path}")
     d = np.load(path, allow_pickle=True)
@@ -280,6 +288,345 @@ def lhc_higgs_signal_strength() -> float:
     return 0.33
 
 
+# =============================================================================
+# Mass-dependent bounds on the mixing of a light CP-even scalar with the Higgs
+# =============================================================================
+#
+# sin(theta) below is the mixing of the dark-Higgs matching: the light state h'
+# couples to SM fermions and gauge bosons as sin(theta) times the SM Higgs. Every
+# source is mapped onto that convention in its file header (Winkler's s_theta of
+# his Eq. 2; the BC4 theta of Beacham et al. Eqs. 2.5 and 9.1 for NA62; LEP's
+# xi^2 = sin^2 theta). Which searches apply depends on how h' decays:
+#
+#   "visible"    h' decays to SM particles only (true when h' -> chi chi is closed,
+#                m_h' < 2 m_chi): rare meson decays with visible or displaced
+#                final states, beam dumps, LEP with SM-like decays.
+#   "invisible"  h' -> chi chi dominates (m_h' > 2 m_chi and y_chi >> sin(theta) m_f/v):
+#                missing-energy searches only, K+ -> pi+ + inv, B+ -> K+ + inv and
+#                the decay-mode-independent LEP search.
+#
+# Both are combined with the LHC signal-strength bound 0.33 as a union of
+# excluded sin(theta) intervals; light_scalar_sin_theta_max() returns the largest
+# sin(theta) not inside any of them.
+
+LIGHT_SCALAR_DIR = _HERE / "constraints_data" / "light_scalar"
+
+# B+ -> K+ + invisible: BaBar (arXiv:1303.7465) Eq. (4), hadronic tag, 90% CL,
+# signal region 0 < s_B = q^2/m_B^2 < 0.3, so it is applied for m_h' < sqrt(0.3) m_B.
+BR_BKNUNU_MAX = 1.6e-5
+SB_MAX_BKNUNU = 0.3
+# Decay-mode-independent OPAL search (arXiv:hep-ex/0206022, page 14 and conclusions):
+# k = sigma/sigma_SM < 0.1 for 1 keV < m < 19 GeV, any decay of the scalar.
+OPAL_DMI_K_MAX, OPAL_DMI_M_MAX = 0.1, 19.0
+# ATLAS Run 1+2 combination, B(H -> inv) < 0.107 at 95% CL (arXiv:2301.10731,
+# Table 1, page 9). Gamma_h^SM = 4.07 MeV (PDG 2020 Higgs review, Table 11.3).
+BR_H_INV_MAX = 0.107
+GAMMA_H_SM_GEV = 4.07e-3
+
+# Rare-decay inputs for the B -> K h' and K -> pi h' rates (Winkler, arXiv:1809.01876,
+# Eqs. A2-A6, A8, A9). M_TOP_LOOP is the running top mass in the W-t loop; with it
+# the K+ -> pi+ h' rate reproduces the NA62 conversion between their HEPData Tables 1
+# and 3 (BR/sin^2 theta = 1.380e-3 at m -> 0) to 3%.
+G_FERMI = 1.1663787e-5
+M_TOP_LOOP = 163.0
+V_TS, V_TB, V_TD = 0.0404, 0.999, 0.0086
+M_B_QUARK, M_S_QUARK, M_D_QUARK = 4.18, 0.093, 0.00467
+M_BPLUS, M_KPLUS, M_PIPLUS = 5.27934, 0.493677, 0.13957
+GAMMA_BPLUS = 6.582119e-25 / 1.638e-12   # hbar / tau(B+) [GeV]
+GAMMA_KPLUS = 5.317e-17                  # [GeV]
+
+
+def _lam(mx, my, mz):
+    """Winkler Eq. (A4): dimensionless two-body phase-space function."""
+    return (mx**2 - (my - mz) ** 2) * (mx**2 - (my + mz) ** 2) / mx**4
+
+
+def br_bplus_to_kplus_scalar(m_GeV, sin_theta=1.0):
+    """B(B+ -> K+ h') for a scalar with mixing sin(theta) (Winkler Eqs. A2-A6)."""
+    m = np.asarray(m_GeV, dtype=float)
+    g = (sin_theta * M_B_QUARK * 3.0 * np.sqrt(2.0) * G_FERMI * M_TOP_LOOP**2 * V_TS * V_TB
+         / (V_EW * 16.0 * np.pi**2))
+    f0 = 0.33 / (1.0 - m**2 / 37.5)
+    me2 = 0.25 * (M_BPLUS**2 - M_KPLUS**2) ** 2 / (M_B_QUARK - M_S_QUARK) ** 2 * f0**2
+    with np.errstate(invalid="ignore"):
+        lam = np.clip(_lam(M_BPLUS, M_KPLUS, m), 0.0, None)
+    return g**2 * me2 * np.sqrt(lam) / (16.0 * np.pi * M_BPLUS) / GAMMA_BPLUS
+
+
+def br_kplus_to_piplus_scalar(m_GeV, sin_theta=1.0):
+    """B(K+ -> pi+ h') for a scalar with mixing sin(theta) (Winkler Eqs. A8, A9)."""
+    m = np.asarray(m_GeV, dtype=float)
+    g = (sin_theta * M_S_QUARK * 3.0 * np.sqrt(2.0) * G_FERMI * M_TOP_LOOP**2 * V_TD * V_TS
+         / (V_EW * 16.0 * np.pi**2))
+    me = 0.5 * (M_KPLUS**2 - M_PIPLUS**2) / (M_S_QUARK - M_D_QUARK)
+    with np.errstate(invalid="ignore"):
+        lam = np.clip(_lam(M_KPLUS, M_PIPLUS, m), 0.0, None)
+    return g**2 * me**2 * np.sqrt(lam) / (16.0 * np.pi * M_KPLUS) / GAMMA_KPLUS
+
+
+def _read_columns(name, ncols, dtype=float):
+    rows = [l.split() for l in (LIGHT_SCALAR_DIR / name).read_text().splitlines()
+            if l.strip() and not l.startswith("#")]
+    return [np.array([r[i] for r in rows], dtype=dtype) for i in range(ncols)]
+
+
+def _light_scalar_tables():
+    """Load the five tables once."""
+    if not hasattr(_light_scalar_tables, "cache"):
+        t = {}
+        t["winkler_ceiling"] = _read_columns("winkler2019_visible_ceiling.txt", 2)
+        t["winkler_bbn"] = _read_columns("winkler2019_bbn_floor.txt", 2)
+        t["lep"] = _read_columns("lep2003_fig10a_xi2.txt", 2)
+        t["na62"] = _read_columns("na62_2021_kpix_sin2theta.txt", 3)
+        t["na62_2025"] = _read_columns("na62_2025_kpix_sin2theta.txt", 3)
+        t["na62_2025_kpimumu"] = _read_columns("na62_2025_kpimumu_sin2theta.txt", 2)
+        t["belle2"] = _read_columns("belle2_2023_bks_sintheta.txt", 3)
+        _light_scalar_tables.cache = t
+    return _light_scalar_tables.cache
+
+
+def _interp_tab(m, mt, yt, max_step=None):
+    """Log-log interpolation of a tabulated edge; NaN outside the table, across a
+    gap wider than max_step [GeV], or next to a NaN entry."""
+    m = np.atleast_1d(np.asarray(m, dtype=float))
+    out = np.full(m.shape, np.nan)
+    j = np.searchsorted(mt, m)
+    for k, (mm, jj) in enumerate(zip(m, j)):
+        if jj < len(mt) and mt[jj] == mm:
+            out[k] = yt[jj]
+            continue
+        if jj == 0 or jj == len(mt):
+            continue
+        a, b = jj - 1, jj
+        if max_step is not None and mt[b] - mt[a] > max_step:
+            continue
+        if not (np.isfinite(yt[a]) and np.isfinite(yt[b]) and yt[a] > 0 and yt[b] > 0):
+            continue
+        if mt[a] <= 0:
+            out[k] = yt[a] + (yt[b] - yt[a]) * (mm - mt[a]) / (mt[b] - mt[a])
+            continue
+        w = (np.log(mm) - np.log(mt[a])) / (np.log(mt[b]) - np.log(mt[a]))
+        out[k] = np.exp((1 - w) * np.log(yt[a]) + w * np.log(yt[b]))
+    return out
+
+
+LIGHT_SCALAR_SOURCES = {
+    "visible": ("winkler2019", "na62_2021", "belle2_2023", "lep2003"),
+    "invisible": ("na62_2021_inv", "bknunu_babar2013", "opal_dmi"),
+}
+
+
+# Same sets with the NA62 2025 tables (arXiv:2507.17286 v2) in place of the 2021 curve and the
+# K -> pi mu mu piece added. LIGHT_SCALAR_SOURCES, the default, is unchanged.
+LIGHT_SCALAR_SOURCES_NA62_2025 = {
+    "visible": ("winkler2019", "na62_2025", "na62_2025_kpimumu", "belle2_2023", "lep2003"),
+    "invisible": ("na62_2025_inv", "bknunu_babar2013", "opal_dmi"),
+}
+
+
+# Envelope of the NA62 2021 and 2025 inputs: both sets of intervals are present, so the excluded
+# region at a mass is the union of the two and the lower excluded edge is the lower of the two
+# where both exclude. Each input keeps its own pi0 window.
+LIGHT_SCALAR_SOURCES_NA62_ENVELOPE = {
+    "visible": ("winkler2019", "na62_2021", "na62_2025", "na62_2025_kpimumu", "belle2_2023", "lep2003"),
+    "invisible": ("na62_2021_inv", "na62_2025_inv", "bknunu_babar2013", "opal_dmi"),
+}
+
+
+@contextlib.contextmanager
+def na62_envelope_sources():
+    """Within the block, light_scalar_* use LIGHT_SCALAR_SOURCES_NA62_ENVELOPE. The default is restored on exit."""
+    global LIGHT_SCALAR_SOURCES
+    saved = LIGHT_SCALAR_SOURCES
+    LIGHT_SCALAR_SOURCES = LIGHT_SCALAR_SOURCES_NA62_ENVELOPE
+    try:
+        yield
+    finally:
+        LIGHT_SCALAR_SOURCES = saved
+
+
+@contextlib.contextmanager
+def na62_2025_sources():
+    """Within the block, light_scalar_* use LIGHT_SCALAR_SOURCES_NA62_2025. The default is restored on exit."""
+    global LIGHT_SCALAR_SOURCES
+    saved = LIGHT_SCALAR_SOURCES
+    LIGHT_SCALAR_SOURCES = LIGHT_SCALAR_SOURCES_NA62_2025
+    try:
+        yield
+    finally:
+        LIGHT_SCALAR_SOURCES = saved
+
+
+def light_scalar_excluded_intervals(m_GeV, decay="visible", sources=None):
+    """Excluded sin(theta) intervals at one mass, as {source: (lower, upper)}.
+
+    The LHC signal-strength bound (sin theta > 0.33) is always added by the caller.
+    sources defaults to LIGHT_SCALAR_SOURCES[decay]."""
+    t = _light_scalar_tables()
+    m = float(m_GeV)
+    out = {}
+    for s in (LIGHT_SCALAR_SOURCES[decay] if sources is None else sources):
+        if s == "winkler2019":
+            c = _interp_tab(m, *t["winkler_ceiling"])[0]
+            if np.isfinite(c) and c < 1.0:
+                out[s] = (c, 1.0)
+        elif s in ("na62_2021", "na62_2021_inv"):
+            mt, lo, hi = t["na62"]
+            l = _interp_tab(m, mt, lo, max_step=0.011)[0]
+            h = 1.0 if s.endswith("_inv") else _interp_tab(m, mt, hi, max_step=0.011)[0]
+            if np.isfinite(l) and np.isfinite(h):
+                out[s] = (np.sqrt(l), np.sqrt(h))
+        elif s in ("na62_2025", "na62_2025_inv"):
+            mt, lo, hi = t["na62_2025"]
+            l = _interp_tab(m, mt, lo, max_step=0.011)[0]
+            h = 1.0 if s.endswith("_inv") else _interp_tab(m, mt, hi, max_step=0.011)[0]
+            if np.isfinite(l) and np.isfinite(h):
+                out[s] = (np.sqrt(l), np.sqrt(h))
+        elif s == "na62_2025_kpimumu":
+            mt, edge = t["na62_2025_kpimumu"]
+            e = _interp_tab(m, mt, edge, max_step=0.011)[0]
+            if np.isfinite(e):
+                out[s] = (np.sqrt(e), 1.0)
+        elif s == "belle2_2023":
+            mt, lo, hi = t["belle2"]
+            l = _interp_tab(m, mt, lo, max_step=0.01)[0]
+            h = _interp_tab(m, mt, hi, max_step=0.01)[0]
+            if np.isfinite(l) and np.isfinite(h):
+                out[s] = (l, h)
+        elif s == "lep2003":
+            x = _interp_tab(m, *t["lep"])[0]
+            if np.isfinite(x):
+                out[s] = (np.sqrt(x), 1.0)
+        elif s == "bknunu_babar2013":
+            if m < np.sqrt(SB_MAX_BKNUNU) * M_BPLUS and m < M_BPLUS - M_KPLUS:
+                out[s] = (float(np.sqrt(BR_BKNUNU_MAX / br_bplus_to_kplus_scalar(m))), 1.0)
+        elif s == "opal_dmi":
+            if m < OPAL_DMI_M_MAX:
+                out[s] = (np.sqrt(OPAL_DMI_K_MAX), 1.0)
+        else:
+            raise ValueError(f"unknown light-scalar source {s!r}")
+    return out
+
+
+def light_scalar_sin_theta_max(m_GeV, decay="visible", sources=None, return_source=False):
+    """Largest sin(theta) allowed at each mass by the union of excluded intervals.
+
+    Starts at the LHC value 0.33 and moves down through every interval that
+    contains the current value, until none does. Where no added bound reaches
+    0.33 the result is exactly lhc_higgs_signal_strength()."""
+    m = np.atleast_1d(np.asarray(m_GeV, dtype=float))
+    s_lhc = lhc_higgs_signal_strength()
+    out = np.full(m.shape, s_lhc)
+    which = np.full(m.shape, "lhc", dtype=object)
+    for k, mm in enumerate(m):
+        iv = light_scalar_excluded_intervals(mm, decay, sources)
+        s, src = s_lhc, "lhc"
+        moved = True
+        while moved:
+            moved = False
+            for name, (lo, hi) in iv.items():
+                if lo < s <= hi * (1.0 + 1e-12):
+                    s, src, moved = lo, name, True
+        out[k], which[k] = s, src
+    return (out, which) if return_source else out
+
+
+def light_scalar_bbn_floor(m_GeV):
+    """Smallest sin(theta) allowed by BBN for a scalar decaying to SM particles
+    (Winkler Fig. 8); NaN where the figure shows no BBN bound."""
+    return _interp_tab(m_GeV, *_light_scalar_tables()["winkler_bbn"])
+
+
+def higgs_invisible_ychiH_max(m_chi_GeV=0.0, majorana=True, sin_theta=None):
+    """Upper bound on y_chiH = y_chi sin(theta) from B(h -> invisible).
+
+    The SM-like Higgs h carries the singlet admixture sin(theta), so it couples to
+    the scatterer with y_chi sin(theta) and decays to chi chi when m_chi < m_h/2:
+        Gamma(h -> chi chi) = y_chiH^2 m_h beta^3 / (8 pi)   (Dirac, L = -y chibar chi h)
+    and half that for a Majorana chi with the same Feynman rule (L = -y/2 chibar chi h),
+    which loosens the bound by sqrt(2). With SM production scaled by cos^2(theta)
+    and B = Gamma_inv / (cos^2 Gamma_SM + Gamma_inv) < BR_H_INV_MAX:
+        Gamma_inv < BR cos^2 Gamma_SM / (cos^2 - BR).
+    sin_theta=None takes sin(theta) = 0.33, the weakest case over the allowed range."""
+    s = lhc_higgs_signal_strength() if sin_theta is None else sin_theta
+    c2 = 1.0 - s**2
+    g_inv = BR_H_INV_MAX * c2 * GAMMA_H_SM_GEV / (c2 - BR_H_INV_MAX)
+    beta3 = (1.0 - 4.0 * m_chi_GeV**2 / M_H_GEV**2) ** 1.5
+    norm = 16.0 * np.pi if majorana else 8.0 * np.pi
+    return float(np.sqrt(norm * g_inv / (M_H_GEV * beta3)))
+
+
+def light_scalar_ychiH_ceiling(m_hprime_GeV, m_chi_GeV, scheme="visible", higgs_invisible=False):
+    """Largest achievable y_chiH = y_chi sin(theta) at each m_h', with y_chi <= sqrt(4 pi).
+
+    scheme "visible"     every m_h' uses the visible-decay bounds;
+           "invisible"   every m_h' uses the invisible-decay bounds;
+           "consistent"  visible below 2 m_chi (h' -> chi chi closed), invisible above.
+    higgs_invisible=True also applies higgs_invisible_ychiH_max(m_chi)."""
+    m = np.atleast_1d(np.asarray(m_hprime_GeV, dtype=float))
+    if scheme == "consistent":
+        s = np.where(m < 2.0 * m_chi_GeV, light_scalar_sin_theta_max(m, "visible"),
+                     light_scalar_sin_theta_max(m, "invisible"))
+    elif scheme in ("visible", "invisible"):
+        s = light_scalar_sin_theta_max(m, scheme)
+    else:
+        raise ValueError(f"scheme must be 'visible', 'invisible' or 'consistent', got {scheme!r}")
+    y = np.sqrt(4.0 * np.pi) * s
+    if higgs_invisible:
+        y = np.minimum(y, higgs_invisible_ychiH_max(m_chi_GeV))
+    return y
+
+
+# Spin-independent scattering of the scatterer itself on nucleons through h and h'
+# (used only for the comparison of the two coupling assumptions; not drawn by default).
+# f_N = 0.308 is the Higgs-nucleon form factor ATLAS uses (arXiv:2301.10731, footnote 2).
+F_N_HIGGS = 0.308
+M_NUCLEON = 0.939
+DS50_MIGDAL_FILE = LIGHT_SCALAR_DIR / "ds50_2023_migdal_si.txt"
+
+
+def ds50_migdal_sigma_si(m_chi_GeV, model="weaker"):
+    """DarkSide-50 Migdal-effect 90% CL limit on sigma_SI [cm^2] (arXiv:2207.11967, Fig. 3).
+
+    model "NQ" or "QF" selects one of their two quenching-fluctuation models; "weaker"
+    takes the larger cross section of the two at each mass. NaN outside 39 MeV - 10 GeV."""
+    rows = [l.split() for l in DS50_MIGDAL_FILE.read_text().splitlines()
+            if l.strip() and not l.startswith("#")]
+    m = np.atleast_1d(np.asarray(m_chi_GeV, dtype=float))
+    out = {}
+    for k in ("NQ", "QF"):
+        mk = np.array([float(r[1]) for r in rows if r[0] == k])
+        sk = np.array([float(r[2]) for r in rows if r[0] == k])
+        out[k] = _interp_tab(m, mk, sk)
+    if model == "weaker":
+        return np.fmax(out["NQ"], out["QF"])
+    return out[model]
+
+
+def dd_scatterer_ychiH_max(m_hprime_GeV, m_chi_GeV, sigma_si_cm2, f_s=1.0, f_N=F_N_HIGGS,
+                           target_mass_GeV=37.2, v_max=2.6e-3):
+    """Largest y_chiH = y_chi sin(theta) allowed by a spin-independent limit on the scatterer.
+
+    h and h' exchange between chi (coupled to the singlet) and nucleons (coupled to the
+    doublet) give, for |q| << m_h',
+        G_N = y_chi sin(theta) cos(theta) (f_N m_N / v) (1/m_h'^2 - 1/m_h^2),
+        sigma_SI = mu_chiN^2 G_N^2 / pi,
+    the same bracket as the Rayleigh matching. f_s is the scatterer's share of the local
+    dark matter density. cos(theta) is set to its smallest value over sin(theta) <= 0.33
+    (the weaker bound). The published limits assume a contact interaction, so the result
+    is NaN where m_h' < 3 q_max, q_max = 2 mu_chiA v_max (argon target by default)."""
+    m_hp = np.atleast_1d(np.asarray(m_hprime_GeV, dtype=float))
+    mu = m_chi_GeV * M_NUCLEON / (m_chi_GeV + M_NUCLEON)
+    sigma = np.asarray(sigma_si_cm2, dtype=float) / 0.389379e-27        # cm^2 -> GeV^-2
+    G_max = np.sqrt(np.pi * sigma / f_s) / mu
+    c_min = np.sqrt(1.0 - lhc_higgs_signal_strength() ** 2)
+    with np.errstate(divide="ignore"):
+        bracket = np.abs(1.0 / m_hp**2 - 1.0 / M_H_GEV**2)
+        y = G_max * V_EW / (c_min * f_N * M_NUCLEON * bracket)
+    mu_A = m_chi_GeV * target_mass_GeV / (m_chi_GeV + target_mass_GeV)
+    return np.where(m_hp >= 3.0 * 2.0 * mu_A * v_max, y, np.nan)
+
+
 def dark_photon_babar_bound(M_Aprime_GeV: np.ndarray) -> np.ndarray:
     """Coarse BaBar visible-mode envelope: epsilon <= 1e-3 for
     M_A' in [0.02, 10] GeV, rising as (M_A'/10 GeV)^0.5 above 10 GeV."""
@@ -334,7 +681,7 @@ def draw_dark_higgs_panel(ax, m_chi_GeV=500.0, base_fs=None, linewidth=None):
 
     ax.set_xlim(1e-3, 3e3)
     ax.set_ylim(1e-6, 1e12)
-    ax.set_xlabel(r"$m_{h'}$ [GeV]", fontsize=base_fs)
+    ax.set_xlabel(r"$m_{h\prime}$ [GeV]", fontsize=base_fs)
     ax.set_ylabel(r"$|\sin\theta|$", fontsize=base_fs)
     ax.set_title(r"Dark-Higgs portal", fontsize=base_fs + 1)
     ax.tick_params(labelsize=base_fs - 2)
@@ -545,7 +892,8 @@ def dd_dipole_bound(m_chi_GeV):
 def draw_ew_doublet_panel(ax, base_fs=None, linewidth=None,
                           mann_window=(550.0, 720.0), col_coll=COL_COLLIDER,
                           col_this=None, mu_band=None, direct_labels=False,
-                          col_cmb=None, col_dd=None):
+                          col_cmb=None, col_dd=None, band_edge_lw=None, sizes=None,
+                          mass_label_rotation=90):
     """(m_chi, mu) plane: halo dipole-attenuation bound vs the one-loop dipole
     of a Dirac electroweak doublet -- the higgsino-like candidate class the
     companion halo fit prefers.
@@ -553,10 +901,26 @@ def draw_ew_doublet_panel(ax, base_fs=None, linewidth=None,
     mu_band: optional (m_chi, mu_lo, mu_hi, alpha), the 68% expected band on the
     halo bound, shaded under it and folded into its legend entry.
 
+    band_edge_lw: when set together with mu_band, the halo bound is drawn as the
+    band alone: the fill plus a line of this width on each edge, with no central
+    curve. Default None: the curve is drawn as before.
+
     direct_labels: name each curve in the panel instead of drawing the legend
     below it (the paper figure). col_cmb / col_dd recolour the CMB and
-    direct-detection overlays, which otherwise stay in the legacy greys."""
+    direct-detection overlays, which otherwise stay in the legacy greys.
+
+    sizes: optional dict of type sizes in points with keys "label", "title",
+    "tick", "legend", "annotation", "annotation_math" (curve names that carry
+    a maths script) and "rotated" (the best-fit mass marker). Default None: every
+    size follows base_fs as before.
+
+    mass_label_rotation: angle of the best-fit mass marker drawn with
+    direct_labels. Default 90 (along the band), as before."""
     base_fs, linewidth = _resolve_sizing(base_fs, linewidth)
+    _fs = dict(label=base_fs, title=base_fs + 1, tick=base_fs - 2, legend=base_fs - 2,
+               annotation=base_fs - 2.5, annotation_math=base_fs - 2.5, rotated=base_fs - 3)
+    if sizes is not None:
+        _fs.update(sizes)
     _this, COL_GUIDE = _theme_palette()
     if col_this is None:
         col_this = _this
@@ -571,13 +935,21 @@ def draw_ew_doublet_panel(ax, base_fs=None, linewidth=None,
     ax.fill_between(m_b, mu_b, np.minimum(mu_b * 40.0, _D_YMAX),
                     facecolor="none", hatch="////", edgecolor=col_this,
                     lw=0.0, alpha=0.40, zorder=1)
+    _band_only = mu_band is not None and band_edge_lw is not None
     h_halo, = ax.loglog(m_b, mu_b, color=col_this, lw=linewidth * 1.4, zorder=4,
                         label="Halo attenuation (this work)")
+    if _band_only:
+        h_halo.remove()
+        h_halo = ax.plot([], [], color=col_this, lw=band_edge_lw,
+                         label="Halo attenuation (this work)")[0]
     if mu_band is not None:
         _mb, _mu_lo, _mu_hi, _alpha = mu_band
         _ok = np.isfinite(_mu_lo) & np.isfinite(_mu_hi)
         ax.fill_between(_mb, np.where(_ok, _mu_lo, 1.0), np.where(_ok, _mu_hi, 1.0), where=_ok,
                         color=col_this, alpha=_alpha, lw=0, zorder=3.9)
+        if _band_only:
+            for _edge in (_mu_lo, _mu_hi):
+                ax.plot(_mb, np.where(_ok, _edge, np.nan), color=col_this, lw=band_edge_lw, zorder=3.95)
 
     # Two competing bounds on the same plane, both STRONGER than attenuation.
     #
@@ -648,8 +1020,8 @@ def draw_ew_doublet_panel(ax, base_fs=None, linewidth=None,
 
     _txt_bbox = dict(boxstyle="round,pad=0.18", fc=_ink("white"), ec="none", alpha=0.72)
     ax.text(1.3e0, 1.5e2,
-            "Excluded by halo attenuation (this work)" if direct_labels else "Excluded by halo attenuation",
-            color=col_this, fontsize=base_fs - 2.5, fontweight="bold",
+            "Halo attenuation sensitivity estimate (this work)" if direct_labels else "Halo attenuation sensitivity estimate",
+            color=col_this, fontsize=_fs["annotation"], fontweight="bold",
             ha="left", va="center", zorder=10, bbox=_txt_bbox)
 
     # DROPPED 2026-08-07: the "~7 decades" double-headed arrow used to span the
@@ -658,7 +1030,7 @@ def draw_ew_doublet_panel(ax, base_fs=None, linewidth=None,
     # of them.  Worse, halo -> direct detection is ALSO ~7 decades, so two
     # different 7s would have shared the panel.  The gap is still computed and
     # reported; the caption carries the numbers.
-    _dec_dd = np.log10(_mu_bound / float(dd_dipole_bound(_m_mid)))
+    _dec_dd = np.log10(_mu_bound / float(dd_dipole_bound(_m_mid)[0]))
     _dec_cmb = np.log10(_mu_bound / float(cmb_dipole_bound(_m_mid)))
     print(f"  [Fig5 right] at m_chi = {_m_mid:.0f} GeV: halo mu = {_mu_bound:.3e}, "
           f"CMB = {cmb_dipole_bound(_m_mid):.3e} ({_dec_cmb:.2f} dex stronger), "
@@ -673,28 +1045,29 @@ def draw_ew_doublet_panel(ax, base_fs=None, linewidth=None,
 
     ax.set_xlim(_D_XMIN, _D_XMAX)
     ax.set_ylim(_D_YMIN, _D_YMAX)
-    ax.set_xlabel(r"$m_\chi$ [GeV]", fontsize=base_fs)
-    ax.set_ylabel(r"$\mu$ [GeV$^{-1}$]", fontsize=base_fs)
-    ax.set_title(r"Electroweak-doublet dipole", fontsize=base_fs + 1)
-    ax.tick_params(labelsize=base_fs - 2)
+    ax.set_xlabel(r"$m_\chi$ [GeV]", fontsize=_fs["label"])
+    ax.set_ylabel(r"$\mu$ [GeV$^{-1}$]", fontsize=_fs["label"])
+    ax.set_title(r"Electroweak-doublet dipole", fontsize=_fs["title"])
+    ax.tick_params(labelsize=_fs["tick"])
     if direct_labels:
         # Names sit beside their curves, in the curve colour, where each curve is
         # well separated from the others. Positions are data coordinates on the
         # fixed window above.
         ax.grid(True, which="major", alpha=0.18)
-        _lab = dict(fontsize=base_fs - 2.5, ha="left", va="center", zorder=11,
+        _lab = dict(ha="left", va="center", zorder=11,
                     bbox=dict(boxstyle="round,pad=0.10", fc=_ink("white"), ec="none", alpha=0.85))
         ax.text(1.25, 1.5e-2, r"CMB, split doublet ($\chi_1\chi_1\to\gamma\gamma$)",
-                color=_accent(COL_SPLIT), **_lab)
+                color=_accent(COL_SPLIT), fontsize=_fs["annotation_math"], **_lab)
         ax.text(130.0, 2.2e-4, r"CMB, unsplit ($e^+e^-+\gamma\gamma$)",
-                color=_sub_kw["color"], **_lab)
+                color=_sub_kw["color"], fontsize=_fs["annotation_math"], **_lab)
         ax.text(1.25, 1.1e-6, r"EW doublet, $\mu\sim eg^{2}/64\pi^{2}m_\chi$",
-                color=col_coll, **_lab)
+                color=col_coll, fontsize=_fs["annotation_math"], **_lab)
         ax.text(12.0, 4.5e-8, "Direct detection (PandaX-4T)",
-                color=_dd_kw["color"], **_lab)
+                color=_dd_kw["color"], fontsize=_fs["annotation"], **_lab)
         ax.text(float(np.sqrt(mann_window[0] * mann_window[1])), 2.0e-1,
                 r"best-fit $m_\chi^{\rm ann}$", color=_ink("0.35"),
-                fontsize=base_fs - 3, ha="center", va="center", rotation=90, zorder=11)
+                fontsize=_fs["rotated"], ha="center", va="center", rotation=mass_label_rotation,
+                zorder=11)
         return
     ax.grid(True, which="both", alpha=0.2)
     # Below-plot legend -- matches the left (dark-Higgs) panel's FIG5_LEGEND_KW
@@ -707,9 +1080,14 @@ def draw_ew_doublet_panel(ax, base_fs=None, linewidth=None,
     if mu_band is not None:
         from matplotlib.patches import Patch
         labels = [l + ", 68% expected band" if h is h_halo else l for h, l in zip(handles, labels)]
-        handles = [(Patch(facecolor=col_this, alpha=mu_band[3], edgecolor="none"), h)
-                   if h is h_halo else h for h in handles]
-    ax.legend(handles, labels, fontsize=base_fs - 2, loc="upper center",
+        if _band_only:
+            from matplotlib.colors import to_rgba
+            handles = [Patch(facecolor=to_rgba(col_this, mu_band[3]), edgecolor=col_this, linewidth=band_edge_lw)
+                       if h is h_halo else h for h in handles]
+        else:
+            handles = [(Patch(facecolor=col_this, alpha=mu_band[3], edgecolor="none"), h)
+                       if h is h_halo else h for h in handles]
+    ax.legend(handles, labels, fontsize=_fs["legend"], loc="upper center",
               bbox_to_anchor=(0.5, -0.2), ncol=1,
               **theme_legend_kw(),
               borderpad=0.35, handlelength=2.0, handletextpad=0.45,

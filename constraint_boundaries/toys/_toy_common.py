@@ -34,6 +34,8 @@ def load_toy_inputs(profile="pixelwise_global_rho2"):
 
     phi_chain is (nbin, nsamp): burn-in-trimmed halo-coefficient chain draws
     converted to flux through the loader's own relation, phi = f_nfw * iso_e2.
+
+    The chains are read from the profile's chain directory (see core.totani_data_loader).
     """
     from core.totani_data_loader import _MCMC_DIRS, load_halo_spectrum
     from core.spectrum_source import wrap_halo_as_source
@@ -51,7 +53,7 @@ def load_toy_inputs(profile="pixelwise_global_rho2"):
         lab = [str(x) for x in np.asarray(d["labels"]).ravel()]
         j = [i for i, l in enumerate(lab) if l.lower().startswith("nfw")]
         if len(j) != 1:
-            raise RuntimeError(f"bin {k}: found {len(j)} 'nfw' labels, expected 1")
+            raise RuntimeError(f"bin {k}: found {len(j)} matching labels, expected 1")
         b = burn_in_index(np.asarray(d["logprob"], float))
         ch = np.asarray(d["chain"], float)[b:, :, j[0]].ravel()
         flats.append(ch * float(np.atleast_1d(d["iso_target_e2"])[0]))
@@ -72,6 +74,23 @@ def profiled_chi2(toy, model, sigma):
     den = (model * model * w).sum(-1)
     A = np.where(den > 0, num / np.where(den > 0, den, 1.0), 0.0)
     r = (toy - A[..., None] * model) / sigma
+    return (r * r).sum(-1)
+
+
+def profiled_chi2_whitened(toy, model, sigma):
+    """profiled_chi2 with toy and model divided by sigma before any product.
+
+    Same chi^2 in exact arithmetic. The normalisation sums are then formed as in
+    core.spectral_reshaping.best_fit_normalization, sum((model/sigma)^2), so a model
+    near the smallest float64 (full attenuation) keeps a positive denominator and the
+    profiled A of the production grids.
+    """
+    t = toy / sigma
+    m = model / sigma
+    num = (t * m).sum(-1)
+    den = (m * m).sum(-1)
+    A = np.where(den > 0, num / np.where(den > 0, den, 1.0), 0.0)
+    r = t - A[..., None] * m
     return (r * r).sum(-1)
 
 

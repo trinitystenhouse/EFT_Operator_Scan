@@ -60,12 +60,14 @@ Two sets of files in this deposit are derived from other people's published
 work. Neither the MIT grant of section 1 nor the CC-BY grant of section 2
 extends to them, and nothing here licenses their reuse.
 
-(a) constraints_data/*/*.txt -- 53 curves digitised by us from figures published
-    by other groups (Arina et al. 2021; Ibarra et al. 2024; Hambye et al. 2021;
-    XENONnT 2023; LZ 2022; Fortin & Tait 2012; the Fermi-LAT and H.E.S.S. line
-    searches; CTA and XLZD projections). The underlying limits are the property
-    of their authors and publishers. The digitisation is ours, and carries our
-    reading error rather than theirs. constraints_data/PROVENANCE.tsv gives the
+(a) constraints_data/*/*.txt -- 61 curves digitised or tabulated by us from
+    figures and tables published by other groups (Arina et al. 2021; Ibarra et
+    al. 2024; Hambye et al. 2021; XENONnT 2023; LZ 2022; Fortin & Tait 2012; the
+    Fermi-LAT and H.E.S.S. line searches; CTA and XLZD projections; Winkler
+    2019; the LEP Higgs Working Group; NA62; Belle II; DarkSide-50). The
+    underlying limits are the property of their authors and publishers. Where a
+    curve is a digitisation it is ours and carries our reading error rather than
+    theirs. constraints_data/PROVENANCE.tsv gives the
     source paper, arXiv identifier and source figure for each file.
 
     If you use one of these curves, cite the source paper, not this deposit. If

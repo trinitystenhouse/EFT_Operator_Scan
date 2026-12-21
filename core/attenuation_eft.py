@@ -36,11 +36,19 @@ r_s_tot     = 21.0           # kpc             — Totani scale radius
 r_sun       = 8.0            # kpc             — Sun–GC distance (Totani uses 8 kpc)
 r_vir       = 402.0          # kpc             — virial radius
 
-# Conversion factors
-MSUN_KPC3_TO_GEV_CM3 = 3.817e-8   # 1 M_sun/kpc^3 = 3.817e-8 GeV/cm^3
-KPC_TO_CM             = 3.0857e21  # 1 kpc in cm
+# Conversion factors (core/units.py): Msun kpc^-3 to GeV cm^-3 from CODATA/IAU
+# constants, and the v1 constant for reproducing the published grids
+# (density_constant="v1").
+from core.units import (  # noqa: E402
+    DEFAULT_DENSITY_CONSTANT,
+    DENSITY_CONSTANTS,
+    KPC_TO_CM,
+    MSUN_KPC3_TO_GEV_CM3,
+    MSUN_KPC3_TO_GEV_CM3_V1,
+)
 
-rho_s_GeV = rho_s_tot * MSUN_KPC3_TO_GEV_CM3   # GeV/cm^3
+rho_s_GeV = rho_s_tot * MSUN_KPC3_TO_GEV_CM3        # GeV/cm^3
+rho_s_GeV_v1 = rho_s_tot * MSUN_KPC3_TO_GEV_CM3_V1  # GeV/cm^3, v1 constant
 r_s_cm    = r_s_tot   * KPC_TO_CM               # cm
 r_sun_cm  = r_sun     * KPC_TO_CM               # cm
 r_vir_cm  = r_vir     * KPC_TO_CM               # cm
@@ -278,10 +286,29 @@ OPERATOR_METADATA = {
 # NFW PROFILE AND GEOMETRY
 # =============================================================================
 
-def nfw_density_GeV_cm3(r_cm):
-    """NFW density in GeV/cm^3 using Totani / Via Lactea II parameters."""
+def scale_density_GeV_cm3(density_constant=DEFAULT_DENSITY_CONSTANT):
+    """NFW scale density rho_s in GeV/cm^3 for the unit setting (core/units.py).
+
+    "standard": Msun kpc^-3 to GeV cm^-3 from CODATA/IAU constants (rho_s_GeV).
+    "v1": the v1 constant for reproducing the published grids (rho_s_GeV_v1).
+    """
+    if density_constant == "standard":
+        return rho_s_GeV
+    if density_constant == "v1":
+        return rho_s_GeV_v1
+    raise ValueError(f"density_constant must be one of {tuple(DENSITY_CONSTANTS)}, "
+                     f"got {density_constant!r}")
+
+
+def nfw_density_GeV_cm3(r_cm, density_constant=DEFAULT_DENSITY_CONSTANT):
+    """NFW density in GeV/cm^3 using Totani / Via Lactea II parameters.
+
+    density_constant selects the Msun kpc^-3 to GeV cm^-3 constant ("standard" or
+    "v1", see scale_density_GeV_cm3).
+    """
+    rho_s = scale_density_GeV_cm3(density_constant)
     x = r_cm / r_s_cm
-    return rho_s_GeV / (x * (1.0 + x)**2)
+    return rho_s / (x * (1.0 + x)**2)
 
 
 def galactocentric_radius_cm(ell_cm, l_deg, b_deg):
@@ -306,12 +333,12 @@ def los_length_cm(l_deg, b_deg, r_vir_cm=r_vir_cm):
     return L
 
 
-def compute_J_los(l_deg, b_deg, power=2, n_points=500):
+def compute_J_los(l_deg, b_deg, power=2, n_points=500, density_constant=DEFAULT_DENSITY_CONSTANT):
     """J-factor integral  J = int rho^power dl  along line of sight (l, b)."""
     L = los_length_cm(l_deg, b_deg)
     ell = np.linspace(0.0, L, n_points)
     r   = galactocentric_radius_cm(ell, l_deg, b_deg)
-    rho = nfw_density_GeV_cm3(r)
+    rho = nfw_density_GeV_cm3(r, density_constant)
     integrand = rho**power
     return np.trapezoid(integrand, ell)
 
@@ -600,61 +627,150 @@ def sigma_tot_scalar_array(E_gamma_arr, mchi, c_phi, Lambda, n_theta=200):
     return sig_fb * FB_TO_CM2
 
 
-def _roi_prefactor_key(l_grid, b_grid):
+def _roi_prefactor_key(l_grid, b_grid, power=2.0, column="cospatial", n_points_J=500,
+                       weighting="uniform", n_gl=0, density_constant=DEFAULT_DENSITY_CONSTANT):
     l_grid = np.asarray(l_grid, dtype=float)
     b_grid = np.asarray(b_grid, dtype=float)
     return (
         tuple(np.round(l_grid, 8).tolist()),
         tuple(np.round(b_grid, 8).tolist()),
+        float(power),
+        str(column),
+        int(n_points_J),
+        str(weighting),
+        int(n_gl),
+        str(density_constant),
     )
 
 
-def roi_tau_prefactor(l_grid, b_grid, n_points_J=500):
+ROI_COLUMN_MODELS = ("cospatial", "full")
+ROI_WEIGHTINGS = ("solid_angle", "uniform")
+# Gauss-Legendre nodes per axis and per quadrant of the ROI for the solid-angle
+# weighting (see roi_sightlines).
+ROI_GL_NODES = 27
+
+
+def roi_sightlines(l_grid, b_grid, weighting="solid_angle", n_gl=ROI_GL_NODES):
+    """Sightlines (l, b, w) [deg, deg, weight] over the ROI spanned by l_grid x b_grid.
+
+    weighting="uniform": the nodes of l_grid x b_grid with equal weights.
+    weighting="solid_angle": a Gauss-Legendre product grid with n_gl nodes per
+        axis on [min l, max l] x each sign group of b_grid ([min |b|, max |b|]);
+        w = w_l w_b cos b, the solid-angle element. The node positions of the
+        input grids are not used, only their extent.
     """
-    Return K = sum_{ROI} (J1 * J2) / sum_{ROI} J2  [GeV/cm^2]
+    if weighting not in ROI_WEIGHTINGS:
+        raise ValueError(f"weighting must be one of {ROI_WEIGHTINGS}, got {weighting!r}")
+    l_grid = np.asarray(l_grid, dtype=float)
+    b_grid = np.asarray(b_grid, dtype=float)
+    if weighting == "uniform":
+        L, B = np.meshgrid(l_grid, b_grid)
+        L, B = L.ravel(), B.ravel()
+        return L, B, np.ones_like(L)
+    x, wx = np.polynomial.legendre.leggauss(int(n_gl))
 
-    where J1 = int rho dl  (column density, linear in rho — enters tau)
-          J2 = int rho^2 dl (emissivity — enters the NFW-rho^2 halo flux)
+    def _axis(lo, hi):
+        return 0.5 * (hi - lo) * (x + 1.0) + lo, 0.5 * (hi - lo) * wx
 
-    The rho^2 weighting is intentional: Totani's halo excess photons are
-    produced by DM annihilation (rho^2 emissivity), so high-emissivity
-    lines of sight contribute more to the observed flux and should receive
-    proportionally more weight in the mean optical depth.
+    l_nodes, l_w = _axis(float(l_grid.min()), float(l_grid.max()))
+    Ls, Bs, Ws = [], [], []
+    for sel in (b_grid < 0.0, b_grid >= 0.0):
+        if not np.any(sel):
+            continue
+        bg = b_grid[sel]
+        b_nodes, b_w = _axis(float(bg.min()), float(bg.max()))
+        L, B = np.meshgrid(l_nodes, b_nodes, indexing="ij")
+        W = l_w[:, None] * b_w[None, :] * np.cos(np.deg2rad(B))
+        Ls.append(L.ravel()); Bs.append(B.ravel()); Ws.append(W.ravel())
+    return np.concatenate(Ls), np.concatenate(Bs), np.concatenate(Ws)
 
-    tau_bar(E) = K * sigma(E) / m_chi
+
+def roi_tau_prefactor(l_grid, b_grid, n_points_J=500, *, power=2.0, column="cospatial",
+                      weighting=None, n_gl=ROI_GL_NODES, density_constant=DEFAULT_DENSITY_CONSTANT):
     """
-    key = _roi_prefactor_key(l_grid, b_grid)
+    Emissivity-weighted, ROI-averaged dark matter column K [GeV/cm^2], with
+    tau_bar(E) = K * sigma(E) / m_chi.
+
+    column="cospatial" (production setting):
+        K = sum_n Om_n Int eps(l) N(l) dl / sum_n Om_n Int eps(l) dl,
+        N(l) = Int_0^l rho dl'  (observer to the emission point),
+        eps = rho^power, Om_n the weight of sightline n.
+        The halo photons are produced within the scattering medium, so each
+        crosses only the column between its production point and the observer.
+        weighting="solid_angle" (default): Om_n = w_l w_b cos b on a
+        Gauss-Legendre sightline grid (n_gl nodes per axis and per quadrant)
+        over the ROI spanned by l_grid x b_grid, see roi_sightlines.
+        weighting="uniform": Om_n = 1 on the nodes of l_grid x b_grid.
+
+    column="full":
+        K = sum_ROI J1 * J_eps / sum_ROI J_eps, J1 = Int_0^L rho dl to the
+        virial radius on the far side, i.e. each sightline's whole column. This
+        is the column seen by a source behind the halo. With power=2 and
+        density_constant="v1" it reproduces the value used for the grids of
+        arXiv:2608.29546 v1 (4.77e22 GeV/cm^2 for the disk-excluded ROI), which
+        used power=2 for both emissivity profiles. Always uniform weights on
+        the nodes of l_grid x b_grid.
+
+    power is the emissivity power of the halo template (2 for rho^2, 2.5 for
+    rho^2.5). density_constant selects the Msun kpc^-3 to GeV cm^-3 constant:
+    "standard" (CODATA/IAU constants, default) or "v1" (the v1 constant for
+    reproducing the published grids). K is linear in it.
+    """
+    if column not in ROI_COLUMN_MODELS:
+        raise ValueError(f"column must be one of {ROI_COLUMN_MODELS}, got {column!r}")
+    if column == "full":
+        if weighting not in (None, "uniform"):
+            raise ValueError("column='full' uses the v1 nodes with equal weights only")
+        weighting = "uniform"
+    elif weighting is None:
+        weighting = "solid_angle"
+    if weighting not in ROI_WEIGHTINGS:
+        raise ValueError(f"weighting must be one of {ROI_WEIGHTINGS}, got {weighting!r}")
+    scale_density_GeV_cm3(density_constant)  # validates the setting
+    n_gl_key = int(n_gl) if weighting == "solid_angle" else 0
+    key = _roi_prefactor_key(l_grid, b_grid, power, column, n_points_J, weighting, n_gl_key,
+                             density_constant)
     cached = _ROI_PREFAC_CACHE.get(key)
     if cached is not None:
         return float(cached)
 
-    l_grid = np.asarray(l_grid, dtype=float)
-    b_grid = np.asarray(b_grid, dtype=float)
-    sum_J2 = 0.0
-    sum_J1J2 = 0.0
+    sum_w = 0.0
+    sum_wN = 0.0
 
-    for b in b_grid:
-        for l in l_grid:
-            J2 = float(compute_J_los(float(l), float(b), power=2, n_points=int(n_points_J)))
-            if not np.isfinite(J2) or J2 <= 0.0:
-                continue
+    if column == "full":
+        l_grid = np.asarray(l_grid, dtype=float)
+        b_grid = np.asarray(b_grid, dtype=float)
+        nodes = [(float(l), float(b), 1.0) for b in b_grid for l in l_grid]
+    else:
+        nodes = zip(*(a.tolist() for a in roi_sightlines(l_grid, b_grid, weighting, n_gl)))
 
-            L = los_length_cm(float(l), float(b))
+    for l, b, om in nodes:
+        L = los_length_cm(float(l), float(b))
+        if column == "full":
+            # Same nodes as the v1 production calculation.
+            J_eps = float(compute_J_los(float(l), float(b), power=power, n_points=int(n_points_J),
+                                        density_constant=density_constant))
             ell = np.linspace(0.0, L, int(n_points_J))
-            r = galactocentric_radius_cm(ell, float(l), float(b))
-            rho = nfw_density_GeV_cm3(r)
-            J1 = float(np.trapezoid(rho, ell))
+            rho = nfw_density_GeV_cm3(galactocentric_radius_cm(ell, float(l), float(b)), density_constant)
+            N_w = float(np.trapezoid(rho, ell)) * J_eps
+        else:
+            # Geometric nodes resolve the inner halo; 8 * n_points_J nodes
+            # converge K to better than 1e-3.
+            ell = np.concatenate([[0.0], np.geomspace(1e-4 * KPC_TO_CM, L, 8 * int(n_points_J))])
+            rho = nfw_density_GeV_cm3(galactocentric_radius_cm(ell, float(l), float(b)), density_constant)
+            eps = rho**power
+            N_cum = np.concatenate([[0.0], np.cumsum(0.5 * (rho[1:] + rho[:-1]) * np.diff(ell))])
+            J_eps = float(np.trapezoid(eps, ell))
+            N_w = float(np.trapezoid(eps * N_cum, ell))
+        if not np.isfinite(J_eps) or J_eps <= 0.0 or not np.isfinite(N_w) or N_w <= 0.0:
+            continue
+        sum_w += om * J_eps
+        sum_wN += om * N_w
 
-            if not np.isfinite(J1) or J1 <= 0.0:
-                continue
+    if sum_w <= 0.0:
+        raise ValueError("ROI prefactor failed: emissivity sum <= 0.")
 
-            sum_J2 += J2
-            sum_J1J2 += (J1 * J2)
-
-    if sum_J2 <= 0.0:
-        raise ValueError("ROI prefactor failed: sum_J2 <= 0.")
-
-    K = sum_J1J2 / sum_J2
+    K = sum_wN / sum_w
     _ROI_PREFAC_CACHE[key] = float(K)
     return float(K)
 

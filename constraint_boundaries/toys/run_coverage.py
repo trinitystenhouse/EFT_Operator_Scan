@@ -92,20 +92,35 @@ def main():
                          "toy_grid_<op><tag>.npz from run_calibration.py --profile, and write tagged outputs")
     ap.add_argument("--ops", nargs="+", default=list(OPS), choices=list(OPS),
                     help="subset of operators, e.g. --ops dipole_magnetic for a spot check")
+    ap.add_argument("--grid-dir", type=Path, default=_HERE, help="where toy_grid_<op><tag><grid-suffix>.npz is read")
+    ap.add_argument("--grid-suffix", default="", help="suffix of the tau cache files, e.g. '_v1'")
+    ap.add_argument("--masses", nargs="+", type=float, default=None,
+                    help="test masses in GeV for --mass-set varying (default 1e1 1e2 1e3 1e4)")
+    ap.add_argument("--only-points", nargs="+", type=int, default=None,
+                    help="run only these test points (0-based indices into the full list of points, in --ops "
+                         "order); each keeps the random stream it has in the full run. Default: all")
+    ap.add_argument("--chunk", type=int, default=None,
+                    help="toys per block in the grid-minimum pass (bounds memory; results unchanged); "
+                         "default: all toys at once")
     a = ap.parse_args()
     tag = profile_tag(a.profile)
 
     E, phi_true, sig, phi_chain, _ = load_toy_inputs(a.profile)
     nb, ns = phi_chain.shape
+    masses = VARYING_MASSES_GEV if a.masses is None else tuple(a.masses)
 
     specs = []
     for op in a.ops:
-        g = np.load(_HERE / f"toy_grid_{op}{tag}.npz")
+        g = np.load(a.grid_dir / f"toy_grid_{op}{tag}{a.grid_suffix}.npz")
         M = g["M"]
         idx = (LEGACY_INDICES if a.mass_set == "legacy" else
-               [int(np.argmin(np.abs(np.log10(M) - np.log10(m)))) for m in VARYING_MASSES_GEV])
+               [int(np.argmin(np.abs(np.log10(M) - np.log10(m)))) for m in masses])
         specs += [(op, g, i) for i in idx]
     streams = np.random.SeedSequence(a.seed).spawn(len(specs))
+    if a.only_points is not None:
+        keep = sorted(set(a.only_points))
+        specs = [specs[i] for i in keep]
+        streams = [streams[i] for i in keep]
     print(f"[coverage] N={a.ntoy} per point, {len(specs)} points, mass set '{a.mass_set}', "
           f"independent residuals per point (SeedSequence {a.seed})")
 
@@ -127,9 +142,13 @@ def main():
         chi2_null = profiled_chi2(toys, np.broadcast_to(phi_true, toys.shape), sig)
         chi2_min = chi2_star.copy()
         Lpow = L[:, None] ** (-p)
+        step = a.ntoy if a.chunk is None else a.chunk
         for m_i in range(len(M)):
             mdl = phi_true * np.exp(-tau_ref[m_i][None, :] * Lpow)
-            chi2_min = np.minimum(chi2_min, np.nanmin(profiled_chi2(toys[:, None, :], mdl[None], sig), axis=1))
+            for s0 in range(0, a.ntoy, step):
+                sl = slice(s0, s0 + step)
+                chi2_min[sl] = np.minimum(chi2_min[sl], np.nanmin(
+                    profiled_chi2(toys[sl, None, :], mdl[None], sig), axis=1))
         qa, qb = chi2_star - chi2_min, chi2_star - chi2_null
 
         q90a, ea, ba = quantile_with_error(qa, rng=rng)
@@ -150,7 +169,8 @@ def main():
                         tau_max=col("tau_max"), q90=col("q90a"), q90_err=col("q90a_err"),
                         q90_boot=col("q90a_boot"), q90_b=col("q90b"), q90_b_err=col("q90b_err"),
                         coverage=col("cov"), coverage_err=col("cov_err"), ntoy=a.ntoy, seed=a.seed,
-                        mass_set=a.mass_set, profile=a.profile, statistic="a: chi2 - chi2_min (production); b: chi2 - chi2(tau=0)")
+                        mass_set=a.mass_set, profile=a.profile, statistic="a: chi2 - chi2_min (production); b: chi2 - chi2(tau=0)",
+                        grid_file_suffix=a.grid_suffix)
 
     q90a, ea, q90b = col("q90a"), col("q90a_err"), col("q90b")
     print(f"\n  q90(a) across {len(rows)} points: min={q90a.min():.3f} median={np.median(q90a):.3f} "

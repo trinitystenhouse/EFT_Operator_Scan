@@ -70,6 +70,7 @@ from core.spectrum_source import (  # noqa: E402
     wrap_halo_as_source,
 )
 from core.totani_data_loader import _MCMC_DIRS, load_halo_spectrum  # noqa: E402
+from core.units import msun_kpc3_to_gev_cm3  # noqa: E402
 
 
 OUTDIR = _ROOT / "constraint_boundaries"
@@ -251,9 +252,37 @@ def source_spectrum(args, spectrum):
         table_path=table,
         normalise=False,
     )
-    sigmav_ref = smooth_nfw_sigma_v_from_norm(1.0, args.ann_mass)
+    sigmav_ref = smooth_nfw_sigma_v_from_norm(1.0, args.ann_mass,
+                                              density_constant=getattr(args, "density_constant", "standard"))
     label = f"PPPC {args.channel}, m_ann={args.ann_mass:g} GeV"
     return source, label, True, sigmav_ref
+
+
+def _column_K_used(args, spectrum) -> float:
+    """The column prefactor K [GeV/cm^2] this run's tau used, for the output record."""
+    if spectrum.tau_prefactor_K is not None:
+        return float(spectrum.tau_prefactor_K)
+    from core.attenuation_eft import roi_tau_prefactor
+    from core.spectral_reshaping import ReshapingConfig
+    import dataclasses
+    grids = {f.name: f.default_factory() for f in dataclasses.fields(ReshapingConfig)
+             if f.name in ("l_grid", "b_grid")}
+    dc = getattr(args, "density_constant", "standard")
+    if args.column_model == "full_v1":
+        return roi_tau_prefactor(grids["l_grid"], grids["b_grid"], column="full", power=2.0,
+                                 density_constant=dc)
+    return roi_tau_prefactor(grids["l_grid"], grids["b_grid"], column="cospatial",
+                             power=float(args.emissivity_power),
+                             weighting=_column_weighting(args, spectrum), density_constant=dc)
+
+
+def _column_weighting(args, spectrum) -> str:
+    """Sightline weighting of the column this run used, for the output record."""
+    if spectrum.tau_prefactor_K is not None:
+        return "override"
+    if args.column_model == "full_v1":
+        return "v1_nodes"
+    return "uniform" if args.column_model == "cospatial_unweighted" else "solid_angle"
 
 
 def save_boundary(
@@ -269,12 +298,14 @@ def save_boundary(
     tau_grid: np.ndarray,
     valid_mask: np.ndarray,
     validity_meta: dict,
+    extra_meta: dict | None = None,
 ) -> Path | None:
     if boundary.size == 0:
         print(f"  [WARN] No {model_kind} 90% CL contour found.")
         return None
 
-    OUTDIR.mkdir(parents=True, exist_ok=True)
+    outdir = Path(args.out_dir) if getattr(args, "out_dir", None) else OUTDIR
+    outdir.mkdir(parents=True, exist_ok=True)
     suffix = "_majorana" if args.majorana else ""
 
     # Filename convention:
@@ -303,7 +334,7 @@ def save_boundary(
     # --out-suffix lets a variant run (e.g. profiled-normalisation) be written
     # alongside the production grids instead of overwriting them.
     out_suffix = getattr(args, "out_suffix", "") or ""
-    out = OUTDIR / (
+    out = outdir / (
         f"{stem}_{model_kind}_"
         f"{args.dm_type}_{args.operator}{suffix}{out_suffix}_90cl.npz"
     )
@@ -340,11 +371,12 @@ def save_boundary(
         data_source=spectrum.source_label,
         halo_profile=args.halo_profile if args.dataset == "halo" else "",
         nfw_label=halo.nfw_label if halo is not None else "",
-        tau_prefactor_K=(
-            np.float32(spectrum.tau_prefactor_K)
-            if spectrum.tau_prefactor_K is not None
-            else np.float32(np.nan)
-        ),
+        tau_prefactor_K=np.float32(_column_K_used(args, spectrum)),
+        column_model=(str(args.column_model) if spectrum.tau_prefactor_K is None else "override"),
+        column_weighting=_column_weighting(args, spectrum),
+        density_constant=(str(getattr(args, "density_constant", "standard"))
+                          if spectrum.tau_prefactor_K is None else "override"),
+        msun_kpc3_to_gev_cm3=np.float64(msun_kpc3_to_gev_cm3(getattr(args, "density_constant", "standard"))),
         source_model=args.source,
         source_label=source_label,
         fit_normalization=bool(args.fit_normalization),
@@ -384,6 +416,7 @@ def save_boundary(
         bin_ratio_min=np.float32(args.bin_geometry["bin_ratio_min"]),
         bin_ratio_max=np.float32(args.bin_geometry["bin_ratio_max"]),
         bin_grid_uniform=bool(args.bin_geometry["uniform"]),
+        **(extra_meta or {}),
     )
     print(f"  saved {model_kind}: {out}")
     return out
@@ -397,10 +430,16 @@ def make_plot(boundaries: dict[str, np.ndarray], args, halo, source_label: str, 
     colors = {
         "raw_attenuation": "C3",
         "spectral_reshaping": "C0",
+        "attenuation_exact": "C2",
+        "transport": "C1",
+        "transport_aboveband": "C4",
     }
     labels = {
         "raw_attenuation": "Halo-component raw attenuation only",
         "spectral_reshaping": "Halo-component transfer: survival + in-scatter",
+        "attenuation_exact": "Attenuation, co-spatial column distribution",
+        "transport": "All-order transport, co-spatial column distribution",
+        "transport_aboveband": "All-order transport, with sources above the fit band",
     }
 
     for key, boundary in boundaries.items():
@@ -545,6 +584,19 @@ def parse_args():
                         "template ROI recovery w(theta). Default: read from "
                         "--halo-profile (rho2 -> 2, rho2.5 -> 2.5) when "
                         "--roi-recovery-model template, else 2. Recorded in the output.")
+    p.add_argument("--column-model", default="cospatial", choices=["cospatial", "cospatial_unweighted", "full_v1"],
+                   help="Halo dark matter column: 'cospatial' (photons cross only the column "
+                        "between their production point and the observer, weighted by the "
+                        "halo emissivity rho^p, sightlines weighted by solid angle cos b), "
+                        "'cospatial_unweighted' (the same with equal weights on the 15 x 16 "
+                        "grid nodes, the previous column) or 'full_v1' (whole sightline, "
+                        "rho^2 weight; reproduces arXiv:2608.29546 v1). Recorded in the "
+                        "output together with the sightline weighting.")
+    p.add_argument("--density-constant", default="standard", choices=["standard", "v1"],
+                   help="Msun kpc^-3 to GeV cm^-3 constant of the halo column: 'standard' "
+                        "(from CODATA/IAU constants, 3.796434901e-8) or 'v1' (3.817e-8, the v1 "
+                        "constant for reproducing the published grids; with --column-model "
+                        "full_v1 it reproduces arXiv:2608.29546 v1). Recorded in the output.")
     p.add_argument("--sigma-model", default="linear_grid",
                    choices=["linear_grid", "closed_form"],
                    help="linear_grid: published quadrature. closed_form: analytic "
@@ -595,6 +647,36 @@ def parse_args():
              "recomputed from the surviving bins. Default: no cut (use the "
              "dataset's full band).",
     )
+    p.add_argument(
+        "--out-dir", default=None,
+        help="Directory for the boundary files. Default: constraint_boundaries/ of this checkout.",
+    )
+    p.add_argument(
+        "--arms", nargs="+", default=None, metavar="ARM",
+        help="Which arms to compute, space- or comma-separated. Choices: "
+             "raw_attenuation and spectral_reshaping (the single-scatter arms; "
+             "default when --arms is not given), attenuation_exact (attenuation "
+             "averaged over the distribution of the co-spatial column, no in-scatter) "
+             "and transport (all-order transport along that column distribution), "
+             "and attenuation_mean (attenuation on the mean column of --column-model, "
+             "any of its three values; writes *_halo_attenuation_mean_* files). "
+             "The two co-spatial arms use the per-mass eigendecomposition, need "
+             "--dataset halo --source measured --column-model cospatial "
+             "--sigma-model closed_form, and write *_halo_attenuation_exact_* / "
+             "*_halo_transport_* files with the same keys as the other arms.",
+    )
+    p.add_argument(
+        "--above-band-sources", action="store_true",
+        help="transport arm only: also carry the native bins above --e-max-fit as "
+             "sources that can scatter into the fitted band (measured central "
+             "values, non-positive set to 0). Recorded in the output; the file "
+             "name carries '_aboveband'.",
+    )
+    p.add_argument(
+        "--transport-n-quad", type=int, default=256,
+        help="Number of equal-probability nodes of the column distribution used by "
+             "the co-spatial arms (default 256).",
+    )
     p.add_argument("--run-all", action="store_true", help="Run the standard full operator set instead of a single operator.")
     p.add_argument("--no-plot", action="store_true")
     p.add_argument("--quiet", action="store_true")
@@ -606,11 +688,143 @@ def parse_args():
     return p.parse_args()
 
 
+LEGACY_ARMS = ("raw_attenuation", "spectral_reshaping")
+TRANSPORT_ARMS = ("attenuation_exact", "transport")
+MEAN_ARM = "attenuation_mean"
+
+
+def requested_arms(args) -> list[str]:
+    """Arms to compute. Without --arms: the two single-scatter arms, as before."""
+    raw = getattr(args, "arms", None)
+    if not raw:
+        return list(LEGACY_ARMS)
+    arms = [a for chunk in raw for a in str(chunk).split(",") if a]
+    choices = LEGACY_ARMS + TRANSPORT_ARMS + (MEAN_ARM,)
+    unknown = [a for a in arms if a not in choices]
+    if unknown:
+        raise SystemExit(f"--arms: unknown {unknown}; choose from {choices}")
+    return list(dict.fromkeys(arms))
+
+
+def validate_transport_request(args, arms: list[str]) -> None:
+    """Refuse a configuration the co-spatial arms are not defined for."""
+    from core.transport_cospatial import LAMBDA_POWER
+
+    if getattr(args, "above_band_sources", False) and "transport" not in arms:
+        raise SystemExit("--above-band-sources applies to the transport arm only")
+    if not any(a in TRANSPORT_ARMS + (MEAN_ARM,) for a in arms):
+        return
+    problems = []
+    if args.dataset != "halo":
+        problems.append("--dataset halo")
+    if str(args.source).lower() not in ("halo", "measured"):
+        problems.append("--source measured")
+    if any(a in TRANSPORT_ARMS for a in arms):
+        if args.column_model not in ("cospatial", "cospatial_unweighted"):
+            problems.append("--column-model cospatial (or cospatial_unweighted)")
+    if args.sigma_model != "closed_form":
+        problems.append("--sigma-model closed_form")
+    if args.operator not in LAMBDA_POWER:
+        problems.append(f"an operator in {sorted(LAMBDA_POWER)}")
+    if problems:
+        raise SystemExit("the co-spatial arms need " + ", ".join(problems))
+
+
+def run_transport_arms(args, arms, *, spectrum, fit_mask, E, phi_data, err, source):
+    """Co-spatial arms on this run's fitted spectrum. Returns (result dict, extra metadata)."""
+    import subprocess
+
+    from core.transport_cospatial import scan_transport, source_grid_with_above_band
+
+    if not np.allclose(source, phi_data):
+        raise SystemExit("the co-spatial arms take the measured spectrum as the source")
+    cfg_kwargs = dict(
+        sigma_model=args.sigma_model, kernel_nodes=args.kernel_nodes,
+        roi_recovery_model=args.roi_recovery_model, f_bin=args.f_bin, x_roi=args.x_roi,
+        n_theta=args.n_theta, apply_roi_weight=not args.no_roi_weight,
+        roi_half_angle_deg=args.roi_half_angle,
+    )
+    kw = {}
+    if args.above_band_sources:
+        E_src, phi_src, fit = source_grid_with_above_band(
+            spectrum.E_bins_GeV, spectrum.phi, fit_mask,
+            drop_lowest_bins=int(getattr(args, "drop_lowest_bins", 0)))
+        kw = dict(E_src=E_src, phi_src=phi_src, fit=fit)
+    result = scan_transport(
+        args.m_chi_grid, args.lambda_grid, operator=args.operator, dm_type=args.dm_type,
+        majorana=args.majorana, couplings=(args.c_s, args.c_p, args.c_phi), E=E, phi=phi_data,
+        err=err, power=float(args.emissivity_power),
+        arms=[a for a in arms if a in TRANSPORT_ARMS], fit_normalization=bool(args.fit_normalization),
+        cfg_kwargs=cfg_kwargs, n_quad=int(args.transport_n_quad),
+        require_lambda_gt_mdm=bool(args.require_lambda_gt_mdm), verbose=not args.quiet,
+        column_model=args.column_model, density_constant=getattr(args, "density_constant", "standard"),
+        **kw)
+    try:
+        commit = subprocess.check_output(["git", "-C", str(_ROOT), "rev-parse", "HEAD"],
+                                         text=True, stderr=subprocess.DEVNULL).strip()
+    except Exception:  # not a git checkout
+        commit = "unknown"
+    meta = dict(
+        co_spatial_column_distribution=True,
+        transport_n_quad=np.int32(args.transport_n_quad),
+        column_mean_GeV_cm2=np.float64(result["K_mean"]),
+        column_nodes_GeV_cm2=result["nodes"].astype(np.float64),
+        column_weights=result["weights"].astype(np.float64),
+        above_band_sources=bool(args.above_band_sources),
+        source_energies_GeV=np.asarray(result["E_source"], dtype=np.float64),
+        source_flux=np.asarray(result["phi_source"], dtype=np.float64),
+        source_fit_mask=np.asarray(result["fit_source"], dtype=np.uint8),
+        eigenvector_condition_max=np.float64(np.max(result["eig_cond"])),
+        tau_max_grid_definition="removal optical depth on the mean co-spatial column",
+        single_scatter_cap_applied=False,
+        code_commit=commit,
+    )
+    return result, meta
+
+
+def run_mean_arm(args, *, fit_mask, E, phi_data, err, source):
+    """attenuation_mean on this run's fitted spectrum. Returns (result dict, extra metadata)."""
+    import subprocess
+
+    from core.transport_cospatial import scan_attenuation_mean
+
+    if not np.allclose(source, phi_data):
+        raise SystemExit("the attenuation_mean arm takes the measured spectrum as the source")
+    cfg_kwargs = dict(
+        sigma_model=args.sigma_model, kernel_nodes=args.kernel_nodes,
+        roi_recovery_model=args.roi_recovery_model, f_bin=args.f_bin, x_roi=args.x_roi,
+        n_theta=args.n_theta, apply_roi_weight=not args.no_roi_weight,
+        roi_half_angle_deg=args.roi_half_angle,
+    )
+    result = scan_attenuation_mean(
+        args.m_chi_grid, args.lambda_grid, operator=args.operator, dm_type=args.dm_type,
+        majorana=args.majorana, couplings=(args.c_s, args.c_p, args.c_phi), E=E, phi=phi_data,
+        err=err, power=float(args.emissivity_power), fit_normalization=bool(args.fit_normalization),
+        cfg_kwargs=cfg_kwargs, require_lambda_gt_mdm=bool(args.require_lambda_gt_mdm),
+        verbose=not args.quiet, column_model=args.column_model,
+        density_constant=getattr(args, "density_constant", "standard"))
+    try:
+        commit = subprocess.check_output(["git", "-C", str(_ROOT), "rev-parse", "HEAD"],
+                                         text=True, stderr=subprocess.DEVNULL).strip()
+    except Exception:  # not a git checkout
+        commit = "unknown"
+    meta = dict(
+        co_spatial_column_distribution=False,
+        column_mean_GeV_cm2=np.float64(result["K_mean"]),
+        tau_max_grid_definition="removal optical depth on the mean column of column_model",
+        single_scatter_cap_applied=False,
+        code_commit=commit,
+    )
+    return result, meta
+
+
 def run_single(args) -> int:
     if getattr(args, "style", None):
         os.environ["TRINITY_PLOT_STYLE"] = args.style
     normalize_operator_choice(args)
     validate_operator_choice(args)
+    arms = requested_arms(args)
+    validate_transport_request(args, arms)
 
     cs0, cp0, cphi0 = operator_couplings(args.operator, args.dm_type)
     args.c_s = cs0 if args.c_s is None else float(args.c_s)
@@ -713,7 +927,9 @@ def run_single(args) -> int:
     print(spectrum.summary())
     print(f"  fit bins       : {int(fit_mask.sum())} / {len(fit_mask)}")
     print(f"  source         : {source_label}")
-    print(f"  model products : {args.dataset}-component raw_attenuation and spectral_reshaping")
+    print(f"  model products : {args.dataset}-component raw_attenuation and spectral_reshaping"
+          if not getattr(args, "arms", None) else f"  arms           : {', '.join(arms)}"
+          + (" (+ sources above the fit band)" if args.above_band_sources else ""))
     print(f"  scope          : scattering applied to the {args.dataset} line-of-sight column")
     print(f"  normalization  : {'fit analytically' if args.fit_normalization else 'fixed to measured spectrum'}")
     print(f"  validity cut   : Lambda^2 >= {float(args.eft_kinematic_factor):g} max(s_max, |t|_max), plus unitarity guide")
@@ -752,7 +968,7 @@ def run_single(args) -> int:
     if args.roi_recovery_model == "template":
         print(f"  ROI recovery   : template w(theta), emissivity power {args.emissivity_power:g}")
 
-    result = scan_reshaping_chi2(
+    result = None if not any(a in LEGACY_ARMS for a in arms) else scan_reshaping_chi2(
         args.m_chi_grid,
         args.lambda_grid,
         dm_type=args.dm_type,
@@ -776,6 +992,8 @@ def run_single(args) -> int:
         kernel_nodes=args.kernel_nodes,
         roi_recovery_model=args.roi_recovery_model,
         roi_emissivity_power=args.emissivity_power,
+        column_model=args.column_model,
+        density_constant=getattr(args, "density_constant", "standard"),
         sigma_model=args.sigma_model,
         x_roi=args.x_roi,
         f_bin=args.f_bin,
@@ -796,6 +1014,8 @@ def run_single(args) -> int:
         sigma_model=args.sigma_model, kernel_nodes=args.kernel_nodes,
         roi_recovery_model=args.roi_recovery_model,
         roi_emissivity_power=args.emissivity_power,
+        column_model=args.column_model,
+        density_constant=getattr(args, "density_constant", "standard"),
         tau_prefactor_override=spectrum.tau_prefactor_K,
         f_bin=args.f_bin, x_roi=args.x_roi,
         n_theta=args.n_theta, apply_roi_weight=not args.no_roi_weight,
@@ -803,6 +1023,8 @@ def run_single(args) -> int:
     )
     arm_of = {"raw_attenuation": "attenuation", "spectral_reshaping": "reshaping"}
     for model_kind, (chi_key, norm_key) in model_specs.items():
+        if model_kind not in arms:
+            continue
         boundary = extract_boundary_from_grid(
             args.m_chi_grid,
             args.lambda_grid,
@@ -837,6 +1059,76 @@ def run_single(args) -> int:
             tau_grid=result["tau_grid"],
             valid_mask=validity_meta["combined_mask"],
             validity_meta=validity_meta,
+        )
+
+    if any(a in TRANSPORT_ARMS for a in arms):
+        t_result, t_meta = run_transport_arms(
+            args, arms, spectrum=spectrum, fit_mask=fit_mask, E=E, phi_data=phi_data,
+            err=err, source=source)
+        for arm in (a for a in TRANSPORT_ARMS if a in arms):
+            kind = arm + ("_aboveband" if arm == "transport" and args.above_band_sources else "")
+            boundary = extract_boundary_from_grid(
+                args.m_chi_grid, args.lambda_grid, t_result[f"chi2_{arm}"], args.delta_chi2)
+            # Same clip as the other arms: the attenuation arm removes through
+            # the removal cross section, the transport arm through the full elastic one.
+            n_before = len(boundary)
+            boundary, m_limit = clip_boundary_to_removal_support(
+                boundary, clip_cfg, arm="attenuation" if arm == "attenuation_exact" else "reshaping")
+            if m_limit is not None:
+                print(f"  removal closes : {kind} tau = 0 above "
+                      f"m_chi = {m_limit:.2f} GeV; clipped {n_before - len(boundary)} "
+                      f"of {n_before} contour points")
+            boundaries[kind] = boundary
+            save_boundary(
+                boundary=boundary,
+                args=args,
+                model_kind=kind,
+                source_label=source_label,
+                halo=halo,
+                spectrum=spectrum,
+                chi2_grid=t_result[f"chi2_{arm}"],
+                norm_grid=t_result[f"norm_{arm}"],
+                tau_grid=t_result["tau_grid"],
+                valid_mask=validity_meta["combined_mask"],
+                validity_meta=validity_meta,
+                extra_meta=dict(t_meta,
+                    chi2_grid_float64=t_result[f"chi2_{arm}"],
+                    norm_grid_float64=t_result[f"norm_{arm}"],
+                    arm_definition=(
+                    "attenuation averaged over the co-spatial column distribution, removal cross section, no in-scatter"
+                    if arm == "attenuation_exact" else
+                    "all-order energy-flux transport along the co-spatial column distribution, "
+                    "full elastic cross section, ROI-weighted kernel")),
+            )
+
+    if MEAN_ARM in arms:
+        m_result, m_meta = run_mean_arm(
+            args, fit_mask=fit_mask, E=E, phi_data=phi_data, err=err, source=source)
+        boundary = extract_boundary_from_grid(
+            args.m_chi_grid, args.lambda_grid, m_result[f"chi2_{MEAN_ARM}"], args.delta_chi2)
+        n_before = len(boundary)
+        boundary, m_limit = clip_boundary_to_removal_support(boundary, clip_cfg, arm="attenuation")
+        if m_limit is not None:
+            print(f"  removal closes : {MEAN_ARM} tau = 0 above "
+                  f"m_chi = {m_limit:.2f} GeV; clipped {n_before - len(boundary)} "
+                  f"of {n_before} contour points")
+        boundaries[MEAN_ARM] = boundary
+        save_boundary(
+            boundary=boundary,
+            args=args,
+            model_kind=MEAN_ARM,
+            source_label=source_label,
+            halo=halo,
+            spectrum=spectrum,
+            chi2_grid=m_result[f"chi2_{MEAN_ARM}"],
+            norm_grid=m_result[f"norm_{MEAN_ARM}"],
+            tau_grid=m_result["tau_grid"],
+            valid_mask=validity_meta["combined_mask"],
+            validity_meta=validity_meta,
+            extra_meta=dict(m_meta,
+                chi2_grid_float64=m_result[f"chi2_{MEAN_ARM}"],
+                norm_grid_float64=m_result[f"norm_{MEAN_ARM}"],
+                arm_definition="attenuation on the mean column, removal cross section, no in-scatter"),
         )
 
     if not args.no_plot and halo is not None:

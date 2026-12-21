@@ -4,7 +4,7 @@
 #    Operator-Resolved Sensitivity Estimates from the Galactic Halo"
 #
 # Usage, from the root of this deposit:
-#   bash scripts/reproduce_production.sh figures     # default: redraw all five figures
+#   bash scripts/reproduce_production.sh figures     # default: redraw the six paper figures
 #   bash scripts/reproduce_production.sh all         # regenerate everything first
 #
 # Variables (all optional):
@@ -113,14 +113,42 @@ then
     "${PYTHON}" "${TOYS}/run_expected.py" 10000 --ops rayleigh_even --chi2-check-tol 1e-3
 fi
 
-echo "[figures] all five"
-# --only N builds a subset and reproduces the published file exactly, for any N.
-# The figure numbers follow the manuscript.
+echo "[figures] the six paper figures"
+# The figure numbers follow the manuscript. Output file names:
+#   Fig. 1 f1_uv_complete_tau_vs_mchi.pdf    Fig. 4 f4_multi_dataset_overlay.pdf
+#   Fig. 2 f2_sensitivity_map.pdf            Fig. 5 f5_dark_higgs_portal.pdf
+#   Fig. 3 f3_halo_constraints.pdf           Fig. 6 f6_ew_doublet_dipole.pdf
 #
 # No environment variable is needed. The IGRB grid tag defaults to
 # _profnorm_removalfix_igrbfix2 inside make_paper_results_figures.py, and each
 # curve is checked against the f_bin recorded in its grid, so a grid with
 # inconsistent binning aborts the build instead of being plotted.
-"${PYTHON}" make_paper_results_figures.py --out-dir paper_plots
+OUT="${OUT_DIR:-paper_plots}"
 
-echo "done. Figures are in ${ROOT}/paper_plots"
+# Fig. 1 needs only the code.
+"${PYTHON}" make_paper_results_figures.py --only 1 --out-dir "${OUT}"
+
+# Figs. 2 to 6 draw the halo result as the range over four foreground models.
+# The four folders of boundary files are read from MEMBERS_DIR
+# (default constraint_boundaries/stage2).
+MEMBERS_DIR="${MEMBERS_DIR:-constraint_boundaries/stage2}"
+if [ ! -d "${MEMBERS_DIR}/baseline__ours" ]
+then
+    echo "Figs. 2 to 6 need the four foreground-model boundary folders in ${MEMBERS_DIR}." >&2
+    echo "Fig. 1 was built. See REPRODUCE.md." >&2
+    exit 3
+fi
+BAND_ARGS=(
+    --headline-kind transport_aboveband
+    --headline-dir "${MEMBERS_DIR}/baseline__ours" --headline-suffix _stage2_baseline__ours
+    --band-label "range over four foreground models"
+    --band-suffix
+    "${MEMBERS_DIR}/baseline__ours::_stage2_baseline__ours"
+    "${MEMBERS_DIR}/baseline__cholis_44c35636::_stage2_baseline__cholis_44c35636"
+    "${MEMBERS_DIR}/so_z6__ours::_stage2_so_z6__ours"
+    "${MEMBERS_DIR}/so_z6__cholis_44c35636::_stage2_so_z6__cholis_44c35636"
+)
+"${PYTHON}" make_paper_results_figures.py --only 2 3 4 --out-dir "${OUT}" "${BAND_ARGS[@]}"
+"${PYTHON}" make_paper_results_figures.py --only --fig5-split --out-dir "${OUT}" "${BAND_ARGS[@]}"
+
+echo "done. Figures are in ${OUT}"

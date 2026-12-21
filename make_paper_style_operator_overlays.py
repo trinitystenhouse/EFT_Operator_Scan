@@ -94,6 +94,9 @@ DATA_DRIVEN_PROFILE_STYLES = {
         "lw": 1.6,
     },
 }
+# Co-spatial arms take the legend label of the raw_attenuation contour.
+_LABEL_KIND = {k: "raw_attenuation" for k in
+               ("transport_aboveband", "transport", "attenuation_exact", "attenuation_mean")}
 PAPER_LABEL_OVERRIDES = {
     "rayleigh_full": r"$O_{\chi\chi FF} / O_{\chi5\chi FF}$",
 }
@@ -484,10 +487,14 @@ LEGEND_KW = dict(**theme_legend_kw())
 def draw_bottom_grouped_legend(
     fig, grouped_handles, *, compact=False, base_fs=10, y_anchor=0.0,
     ncol=3, compact_categories=None, extra_handles=(),
-    compact_handles=None,
+    compact_handles=None, legend_fontsize=None,
 ):
     """Bottom-strip multi-column legend. Font sizes scale with base_fs so the
-    figure matches the rest of the paper set at any PRD width."""
+    figure matches the rest of the paper set at any PRD width.
+
+    legend_fontsize: optional size in points of the compact legend's entries.
+    Default None: base_fs - 2, as before. Returns the compact legend (None for
+    the grouped layout)."""
     if compact:
         # Single unified legend row at the bottom instead of three columns.
         # Concise category labels + this-work halo profiles side-by-side in
@@ -529,7 +536,7 @@ def draw_bottom_grouped_legend(
             loc="lower center",
             bbox_to_anchor=(0.5, y_anchor),
             ncol=ncol,
-            fontsize=base_fs - 2,
+            fontsize=base_fs - 2 if legend_fontsize is None else legend_fontsize,
             alignment="left",
             borderaxespad=0.0,
             borderpad=0.5,
@@ -539,7 +546,7 @@ def draw_bottom_grouped_legend(
             labelspacing=0.35,
             **LEGEND_KW,
         )
-        return
+        return leg
 
     # 3 columns × 2 rows keeps every group with room for a wrapped title and
     # multi-line labels. Grouping puts the two "detection" groups on the top
@@ -789,14 +796,25 @@ BOUNDARY_SUFFIX = ""
 DATA_DRIVEN_MODEL_KINDS = ("raw_attenuation", "spectral_reshaping")
 
 
+# Optional separate location and tag for the halo grids (default None: the same
+# directory and tag as every other boundary file).
+HALO_BOUNDARY_DIR = None
+HALO_BOUNDARY_SUFFIX = None
+# Halo profiles whose data-driven contour is not left on the axes (the legend
+# handle is still returned). Default: empty, every contour is drawn.
+HIDE_DATA_DRIVEN_PROFILES = ()
+
+
 def data_driven_boundary_paths(cfg, *, halo_profile="rho2", source_tag="halo"):
     majorana_suffix = "_majorana" if cfg["majorana"] else ""
+    suffix = BOUNDARY_SUFFIX if HALO_BOUNDARY_SUFFIX is None else HALO_BOUNDARY_SUFFIX
+    folder = BOUNDARY_DIR if HALO_BOUNDARY_DIR is None else Path(HALO_BOUNDARY_DIR)
     stem = (
         f"mcmc_{halo_profile}_{source_tag}_{{kind}}_"
-        f"{cfg['dm_type']}_{cfg['operator']}{majorana_suffix}{BOUNDARY_SUFFIX}_90cl.npz"
+        f"{cfg['dm_type']}_{cfg['operator']}{majorana_suffix}{suffix}_90cl.npz"
     )
     return {
-        kind: BOUNDARY_DIR / stem.format(kind=kind)
+        kind: folder / stem.format(kind=kind)
         for kind in DATA_DRIVEN_MODEL_KINDS
     }
 
@@ -1031,6 +1049,12 @@ def plot_panel(
             "scattering attenuation + spectral reshaping",
             "reshaping_ls",
         ),
+        # Co-spatial arms (boundary files written with --arms ...). They take the
+        # curve style and legend label of the raw_attenuation contour.
+        "transport_aboveband": ("transport with above-band sources", "raw_ls"),
+        "transport": ("transport", "raw_ls"),
+        "attenuation_exact": ("attenuation, column distribution", "raw_ls"),
+        "attenuation_mean": ("attenuation, mean column", "raw_ls"),
     }
     plotted_eft_guide = False
     for halo_profile in data_driven_profiles:
@@ -1073,7 +1097,10 @@ def plot_panel(
             kind_label, linestyle_key = data_driven_specs[kind]
             label = profile_style.get(
                 f"{kind}_label",
-                f"{profile_style['label']} 90% CL {kind_label}",
+                profile_style.get(
+                    f"{_LABEL_KIND.get(kind, kind)}_label",
+                    f"{profile_style['label']} 90% CL {kind_label}",
+                ),
             )
             h_data, = ax.loglog(
                 mchi_curve,
@@ -1084,6 +1111,8 @@ def plot_panel(
                 label=label,
             )
             handles.append(set_legend_group(h_data, "this_work"))
+            if halo_profile in HIDE_DATA_DRIVEN_PROFILES:
+                h_data.remove()
 
     # --- York chi-squared constraint (10-deg GC circle, 50-500 GeV) ---
     york_path = BOUNDARY_DIR / f"york_{dm_type}_{operator}{majorana_suffix}_90cl.npz"

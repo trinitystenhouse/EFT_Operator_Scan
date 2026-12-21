@@ -47,13 +47,13 @@ _STYLE_ALIASES = {
     "conference-talk": "talk",
 }
 
-# --- phd-talk-design tokens (mirror ~/Documents/PhD/UCL/theme) --------------
+# --- talk-design tokens -----------------------------------------------------
 # Ink is the deck's primary/secondary text so figures sit on #0B0A1A without
 # looking like a pasted-in paper figure. Backgrounds stay transparent.
 TALK_INK = "#F2EFF7"
 TALK_INK_DIM = "#A9A2C0"
 TALK_GRID = "#5A5478"
-# Aptos first (present on the user's Mac via Office), then the usual humanist
+# Aptos first (present on machines with Office), then the usual humanist
 # sans fallbacks. Carlito is the closest face available on bare Linux/CI, so
 # sandbox renders stay visually near the real thing.
 SANS_FONT_STACK = [
@@ -643,6 +643,157 @@ def plasma_color(x):
     return plt.get_cmap("plasma")(lift_cmap_x(x))
 
 
+# --------------------------------------------------------------------------- #
+# PAPER FIGURE TYPE SIZES (opt-in, added 27 Nov 2026)
+# --------------------------------------------------------------------------- #
+# One size per role for figures printed at their LaTeX width, so no figure script sets
+# fontsize= or frameon= of its own. Each figure is saved at exactly its include width
+# (PAPER_PAGE_WIDTH_IN), so these point sizes ARE the sizes on the page: LaTeX never rescales.
+# set_paper_style() itself is unchanged (the EFT paper figures were made with its 11/9/9 pt
+# defaults), so a project opts in with apply_paper_figure_sizes() after apply_plot_style("paper").
+# Sizes in points on the printed page:
+#     label       axis labels and colour-bar labels                 9
+#     panel       panel letters and panel titles                    9   (alias title)
+#     tick        tick labels and colour-bar ticks                  8
+#     legend      legend text                                       7.5
+#     cell        values printed in matrix or table cells           7.5
+#     annotation  in-axes annotations: direct labels on curves,     6
+#                 notes and arrows, value boxes, group labels
+#     dense       alias of annotation (6, the floor)
+# One size per role, consistent across the board: categorical tick labels are ticks (8), legends are never dense.
+# Nothing printed may be below PAPER_MIN_PT.
+PAPER_PAGE_WIDTH_IN = {"column": 3.375, "text": 7.0}   # revtex4-2 twocolumn: \columnwidth and \textwidth
+PAPER_MIN_PT = 6.0
+PAPER_FIGURE_SIZES = {"label": 9.0, "title": 9.0, "panel": 9.0, "tick": 8.0, "legend": 7.5, "cell": 7.5,
+                      "annotation": 6.0, "dense": 6.0}
+# One legend box everywhere: the rule, its edge colour and width, and its alpha.
+PAPER_LEGEND_FRAME = {"edgecolor": "0.3", "facecolor": "white", "linewidth": 0.6, "alpha": 0.9}
+
+
+def paper_size(role, fallback=None):
+    """Point size of a paper-figure role while the paper style is active, else `fallback`.
+
+    Use for the one off-rcParams role ("dense"): paper_size("dense", "x-small") keeps
+    the slide styles on a relative size.
+    """
+    if _ACTIVE["style"] != "paper":
+        return fallback
+    return PAPER_FIGURE_SIZES[role]
+
+
+def apply_paper_figure_sizes():
+    """Install PAPER_FIGURE_SIZES and the legend box into rcParams (paper style only; a no-op on slide styles)."""
+    if _ACTIVE["style"] != "paper":
+        return
+    z = PAPER_FIGURE_SIZES
+    f = PAPER_LEGEND_FRAME
+    plt.rcParams.update({
+        "axes.labelsize": z["label"],
+        "axes.titlesize": z["title"],
+        "xtick.labelsize": z["tick"],
+        "ytick.labelsize": z["tick"],
+        "legend.fontsize": z["legend"],
+        "legend.title_fontsize": z["legend"],
+        "legend.frameon": True,
+        "legend.fancybox": False,
+        "legend.edgecolor": f["edgecolor"],
+        "legend.facecolor": f["facecolor"],
+        "legend.framealpha": f["alpha"],
+    })
+
+
+def paper_legend_kw(**overrides):
+    """Legend keywords: the one paper box in the paper style, the themed box on every other style."""
+    if _ACTIVE["style"] == "paper":
+        out = dict(frameon=True, fancybox=False, edgecolor=PAPER_LEGEND_FRAME["edgecolor"],
+                   facecolor=PAPER_LEGEND_FRAME["facecolor"], framealpha=PAPER_LEGEND_FRAME["alpha"])
+        out.update(overrides)
+        return out
+    return theme_legend_kw(**overrides)
+
+
+def harmonise_paper_legends(fig):
+    """Give every legend in `fig` (axes legends and figure legends) the one paper frame: box on, same edge colour,
+    line width and alpha. Called by save_paper_figure, so a figure script never styles a legend frame itself."""
+    if _ACTIVE["style"] != "paper":
+        return
+    f = PAPER_LEGEND_FRAME
+    legs = list(fig.legends)
+    for ax in fig.axes:
+        lg = ax.get_legend()
+        if lg is not None:
+            legs.append(lg)
+    for lg in legs:
+        lg.set_frame_on(True)
+        fr = lg.get_frame()
+        fr.set_boxstyle("square", pad=0.0)
+        fr.set_edgecolor(f["edgecolor"])
+        fr.set_facecolor(f["facecolor"])
+        fr.set_linewidth(f["linewidth"])
+        fr.set_alpha(f["alpha"])
+
+
+def fit_figure_to_width(fig, width, *, pad=0.02, tol=0.002, max_iter=40):
+    """Size `fig` so that its artists span exactly `width` inches, and return the crop box for saving.
+
+    bbox_inches="tight" lets the saved width follow the artists, so every figure ends up a different width
+    and LaTeX then rescales it (and its fonts) to the include width. Here the width is the fixed quantity:
+    the canvas is scaled uniformly (aspect kept, fonts and line widths untouched) until the artists' extent
+    plus `pad` on each side is `width` to within `tol` inches, so the file is written at `width` by
+    construction. The only edit is the canvas size, so every plotted value is unchanged.
+    Returns (bbox, k, residual): the exact-width crop box in inches, the scale applied to the script's
+    figsize and the width error.
+    """
+    from matplotlib.transforms import Bbox
+    w0, h0 = fig.get_size_inches()
+    rend = fig.canvas.get_renderer()
+
+    def extent(k):
+        fig.set_size_inches(w0 * k, h0 * k)
+        relayout = getattr(fig, "_paper_relayout", None)   # 30 Nov 2026: re-place measured legends at the final canvas size
+        if relayout is not None:
+            fig.canvas.draw()
+            relayout(fig)
+        fig.canvas.draw()
+        bb = fig.get_tightbbox(fig.canvas.get_renderer())
+        return bb, bb.width + 2 * pad - width
+
+    k_prev, f_prev = None, None
+    k = width / w0
+    bb, f = extent(k)
+    for _ in range(max_iter):
+        if abs(f) <= tol:
+            break
+        if k_prev is None:
+            slope = w0   # tight width grows roughly like the canvas width
+        else:
+            slope = (f - f_prev) / (k - k_prev) if abs(k - k_prev) > 1e-12 else w0
+            if slope <= 0.2 * w0:
+                slope = w0
+        k_prev, f_prev = k, f
+        k = k - f / slope
+        bb, f = extent(k)
+    box = Bbox.from_extents(bb.x0 - pad, bb.y0 - pad, bb.x1 + pad, bb.y1 + pad)
+    cx = 0.5 * (box.x0 + box.x1)
+    box = Bbox.from_extents(cx - 0.5 * width, box.y0, cx + 0.5 * width, box.y1)   # exact width, tol absorbed
+    return box, float(k), float(f)
+
+
+def save_paper_figure(fig, path_no_ext, width, *, dpi=200, **kw):
+    """Save `fig` as PDF and PNG at exactly `width` inches (PAPER_PAGE_WIDTH_IN["column"] or ["text"]).
+
+    Legends get the one paper frame, the canvas is scaled until the artists span `width`
+    (fit_figure_to_width), and the files are written with that box, so the PDF's natural width equals the
+    LaTeX include width. Returns (width, height, k, residual).
+    """
+    harmonise_paper_legends(fig)
+    box, k, res = fit_figure_to_width(fig, width)
+    sk = current_savefig_kwargs(**kw)
+    fig.savefig(f"{path_no_ext}.pdf", bbox_inches=box, pad_inches=0.0, **sk)
+    fig.savefig(f"{path_no_ext}.png", dpi=dpi, bbox_inches=box, pad_inches=0.0, **sk)
+    return box.width, box.height, k, res
+
+
 def save_figure(fig, path_no_ext, *, dpi=200):
     fig.savefig(
         f"{path_no_ext}.png",
@@ -780,3 +931,421 @@ def annotate_auto_arrow(
         arrowprops=arrowprops,
         **kwargs,
     )
+
+
+# --------------------------------------------------------------------------- #
+# PART A ADDITIONS (30 Nov 2026): additive paper-figure helpers
+# --------------------------------------------------------------------------- #
+# Everything below is a new name. No existing function, size name, rcParam or default is touched, and nothing
+# here is called by an existing function, so existing scripts render exactly as before. Helpers that place
+# artists in figure coordinates register a relayout callback on fig._paper_relayout, which
+# fit_figure_to_width() calls after each canvas resize (the 30 Nov 12:45 hook), so they are re-placed at the
+# final canvas size. Use register_paper_relayout(), which chains with any callback already set.
+import contextlib as _contextlib
+import json as _json
+import re as _re
+import warnings as _warnings
+
+# A1. Venue widths. Measured with figures/scripts/measure_widths.py (tectonic 0.17.0, 30 Nov 2026), copied from
+# a venue-width table. load_venue_widths(path) refreshes it from a JSON file of the same form.
+VENUE_WIDTHS_IN = {
+    "revtex4-2_prd_twocolumn": {"column": 3.4039, "text": 7.0569},
+    "revtex4-2_prl_twocolumn": {"column": 3.4039, "text": 7.0569},
+    "revtex4-2_prd_onecolumn": {"column": 7.0569, "text": 7.0569},
+    "revtex4-2_pre_twocolumn": {"column": 3.4039, "text": 7.0569},
+    "mnras": {"column": 3.3762, "text": 7.0292},
+    "aastex631_default": {"column": 7.1, "text": 7.1},
+    "aastex631_manuscript": {"column": 7.1, "text": 7.1},
+    "elsarticle_5p_twocolumn": {"column": 3.4869, "text": 7.2229},
+    "elsarticle_review": {"column": 4.7738, "text": 4.7738},
+    "beamer_169": {"column": 5.5118, "text": 5.5118},
+    "beamer_43": {"column": 4.252, "text": 4.252},
+    "article_11pt": {"column": 4.9813, "text": 4.9813},
+    "a0poster": {"column": 44.8819, "text": 44.8819},
+    "tikzposter": {"column": 33.1102, "text": 33.1102},
+}
+
+
+def load_venue_widths(path):
+    """Refresh VENUE_WIDTHS_IN from a venue_widths.json (keys with columnwidth_in and textwidth_in). Returns the dict."""
+    with open(path) as fh:
+        raw = _json.load(fh)
+    for key, v in raw.items():
+        if isinstance(v, dict) and "columnwidth_in" in v and "textwidth_in" in v:
+            VENUE_WIDTHS_IN[key] = {"column": float(v["columnwidth_in"]), "text": float(v["textwidth_in"])}
+    return VENUE_WIDTHS_IN
+
+
+def _venue_base_widths(venue):
+    if venue is None:
+        return PAPER_PAGE_WIDTH_IN
+    if venue not in VENUE_WIDTHS_IN:
+        raise KeyError(f"Unknown venue {venue!r}. Known: {', '.join(sorted(VENUE_WIDTHS_IN))}")
+    return VENUE_WIDTHS_IN[venue]
+
+
+def paper_width(span="column", venue=None):
+    """Figure width in inches for a span. `span` is "column", "text", a number (fraction of the text width,
+    0.48 means 0.48 textwidth) or a pair (fraction, "column" or "text") giving the fraction of that width.
+    With venue=None the widths are PAPER_PAGE_WIDTH_IN, so paper_width("column") equals the current value.
+    A venue key of VENUE_WIDTHS_IN gives the measured widths."""
+    base = _venue_base_widths(venue)
+    if isinstance(span, str):
+        if span not in ("column", "text"):
+            raise ValueError(f"span must be 'column', 'text', a fraction or (fraction, 'column'|'text'), got {span!r}")
+        return float(base[span])
+    if isinstance(span, (tuple, list)):
+        if len(span) != 2:
+            raise ValueError(f"A span pair is (fraction, 'column'|'text'), got {span!r}")
+        frac, of = span
+        if of not in ("column", "text"):
+            raise ValueError(f"A span pair is (fraction, 'column'|'text'), got {span!r}")
+        frac = float(frac)
+        if not 0.0 < frac <= 1.0:
+            raise ValueError(f"span fraction must be in (0, 1], got {frac}")
+        return frac * float(base[of])
+    if isinstance(span, bool):
+        raise ValueError(f"Invalid span {span!r}")
+    frac = float(span)
+    if not 0.0 < frac <= 1.0:
+        raise ValueError(f"span fraction must be in (0, 1], got {frac}")
+    return frac * float(base["text"])
+
+
+# A2. Figure size from span and aspect.
+def paper_figsize(span, aspect, venue=None):
+    """(width, width * aspect) in inches, the width from paper_width(span, venue). aspect is height over width."""
+    w = paper_width(span, venue)
+    return (w, w * float(aspect))
+
+
+def aspect_figsize(width, data_aspect, axes_frac=(1.0, 1.0)):
+    """(width, height) for a map or image of fixed data aspect dy/dx (rules.md, recipe 3).
+    axes_frac = (fx, fy) is the fraction of the width and of the height the axes occupy, colour bar included in fx.
+    H = W * fx * data_aspect / fy."""
+    fx, fy = axes_frac
+    if fx <= 0 or fy <= 0:
+        raise ValueError("axes_frac entries must be positive")
+    return (float(width), float(width) * float(fx) * float(data_aspect) / float(fy))
+
+
+# A3. Save by span.
+def save_paper_figure_span(fig, path_no_ext, span="column", venue=None, **kw):
+    """save_paper_figure at paper_width(span, venue). Returns (width, height, k, residual)."""
+    return save_paper_figure(fig, path_no_ext, paper_width(span, venue), **kw)
+
+
+# A4. Semantic palette registry. Empty until a paper loads one, so it affects nothing by default.
+_PAPER_PALETTE = {}
+_PALETTE_STYLE_KEYS = ("linestyle", "marker", "label")
+
+
+def load_paper_palette(source):
+    """Load the paper's semantic palette: a JSON path or a dict, name -> "#rrggbb" or name -> {"color": "#rrggbb",
+    optional "linestyle", "marker", "label"}. Replaces the registry and returns it. A bad colour raises.
+    (figure_check.py --palette reads the plain {name: "#rrggbb"} form.)"""
+    if isinstance(source, dict):
+        raw = source
+    else:
+        with open(source) as fh:
+            raw = _json.load(fh)
+    new = {}
+    for name, v in raw.items():
+        if str(name).startswith("_"):
+            continue                       # "_comment" and similar
+        entry = {"color": v} if isinstance(v, str) else dict(v)
+        col = entry.get("color", entry.pop("hex", None))
+        if col is None or not mcolors.is_color_like(col):
+            raise ValueError(f"Palette entry {name!r} has no valid colour: {v!r}")
+        entry["color"] = col
+        bad = set(entry) - {"color", *_PALETTE_STYLE_KEYS}
+        if bad:
+            raise ValueError(f"Palette entry {name!r} has unknown fields {sorted(bad)}")
+        new[str(name)] = entry
+    _PAPER_PALETTE.clear()
+    _PAPER_PALETTE.update(new)
+    return dict(_PAPER_PALETTE)
+
+
+def paper_palette_keys():
+    """The semantic names in the loaded palette, in file order."""
+    return list(_PAPER_PALETTE)
+
+
+def _palette_entry(key):
+    try:
+        return _PAPER_PALETTE[key]
+    except KeyError:
+        known = ", ".join(_PAPER_PALETTE) or "none loaded, call load_paper_palette()"
+        raise KeyError(f"Unknown paper palette key {key!r}. Known keys: {known}") from None
+
+
+def paper_color(key):
+    """Colour of a palette name. An unknown name raises KeyError, so a typo cannot give a new colour silently."""
+    return _palette_entry(key)["color"]
+
+
+def paper_style(key):
+    """Keywords for ax.plot(**paper_style("best_fit")): color, plus linestyle, marker and label where the palette sets them."""
+    e = _palette_entry(key)
+    out = {"color": e["color"]}
+    for k in _PALETTE_STYLE_KEYS:
+        if k in e:
+            out[k] = e[k]
+    return out
+
+
+# Relayout chaining (the fig._paper_relayout hook read by fit_figure_to_width).
+def register_paper_relayout(fig, fn):
+    """Add `fn(fig)` to the callbacks fit_figure_to_width calls after each canvas resize. Chains with any callback
+    already on fig._paper_relayout, which runs first."""
+    prev = getattr(fig, "_paper_relayout", None)
+    if prev is None:
+        fig._paper_relayout = fn
+    else:
+        def chained(f, _prev=prev, _fn=fn):
+            _prev(f)
+            _fn(f)
+        fig._paper_relayout = chained
+    return fn
+
+
+def _paper_role_size(role, rc_key):
+    """Point size of a paper role, or the matching rcParam on non-paper styles."""
+    return paper_size(role, plt.rcParams[rc_key])
+
+
+# A5. Layout helpers.
+def paper_colorbar(fig, mappable, ax, location="right", *, label=None, **kw):
+    """Colour bar that takes its room from `ax`, so the total width is unchanged (rules.md, recipe 1).
+    Tick and label sizes come from the paper style (tick 8, label 9 pt) and are not overridden per figure.
+    fraction=0.05 and pad=0.02 are defaults that kw can replace. Returns the colour bar."""
+    kw.setdefault("fraction", 0.05)
+    kw.setdefault("pad", 0.02)
+    cb = fig.colorbar(mappable, ax=ax, location=location, **kw)
+    cb.ax.tick_params(labelsize=_paper_role_size("tick", "xtick.labelsize"))
+    if label is not None:
+        cb.set_label(label, fontsize=_paper_role_size("label", "axes.labelsize"))
+    return cb
+
+
+def _unique_handles(fig):
+    seen, hs, ls = set(), [], []
+    for ax in fig.axes:
+        h, lab = ax.get_legend_handles_labels()
+        for hh, ll in zip(h, lab):
+            if ll and not ll.startswith("_") and ll not in seen:
+                seen.add(ll)
+                hs.append(hh)
+                ls.append(ll)
+    return hs, ls
+
+
+def paper_legend_outside(fig, handles=None, labels=None, *, ncol=3, dense=False, location="top", gap_in=0.04, **kw):
+    """One figure legend outside the axes, above (location="top") or below ("bottom") them (rules.md, recipe 2).
+    The legend uses the paper frame (paper_legend_kw) and the legend size, or the dense size with dense=True
+    (avoid dense=True while the house rule is that legends are never dense).
+    It is anchored a fixed `gap_in` inches from the axes' tight box (tick labels, axis labels and titles included) and
+    centred on the axes, and it is re-anchored by the relayout hook at the final canvas size. Handles default to the unique labelled artists of all axes. Returns the legend.
+    """
+    if location not in ("top", "bottom"):
+        raise ValueError("location must be 'top' or 'bottom'")
+    if handles is None:
+        handles, labels = _unique_handles(fig)
+    role = "dense" if dense else "legend"
+    opts = paper_legend_kw(**kw)
+    opts.setdefault("fontsize", _paper_role_size(role, "legend.fontsize"))
+    loc = "lower center" if location == "top" else "upper center"
+    leg = fig.legend(handles, labels, loc=loc, ncol=ncol, bbox_to_anchor=(0.5, 0.5), bbox_transform=fig.transFigure,
+                     **opts)
+
+    def _place(f, _leg=leg):
+        axes = [a for a in f.axes if a.get_visible()]
+        if not axes:
+            return
+        rend = f.canvas.get_renderer()
+        inv = f.transFigure.inverted()
+        pos = [a.get_position() for a in axes]
+        # The gap is measured from the axes' tight box (tick labels, axis labels and titles included), so a
+        # bottom legend clears the x label. Figure legends are not part of an axes' tight box.
+        tight = [inv.transform_bbox(a.get_tightbbox(rend)) for a in axes]
+        x = 0.5 * (min(p.x0 for p in pos) + max(p.x1 for p in pos))
+        gap = gap_in / f.get_size_inches()[1]
+        y = max(b.y1 for b in tight) + gap if location == "top" else min(b.y0 for b in tight) - gap
+        _leg.set_bbox_to_anchor((x, y), transform=f.transFigure)
+
+    _place(fig)
+    register_paper_relayout(fig, _place)
+    return leg
+
+
+def direct_label(ax, line_or_xy, text, *, offset_pt=3.0, ha="left", va="center", **kw):
+    """Label a curve in place of a legend entry (rules.md, recipe 5). `line_or_xy` is a Line2D, whose colour is used and
+    whose last finite point is the anchor, or an (x, y) pair in data coordinates. The text is the "annotation" size of
+    PAPER_FIGURE_SIZES (direct labels on curves are annotations, whatever that step is set to), offset
+    `offset_pt` points to the right, and it is an annotation in offset points, so it needs no relayout."""
+    if hasattr(line_or_xy, "get_xydata"):
+        xy = np.asarray(line_or_xy.get_xydata(), float)
+        good = np.isfinite(xy).all(axis=1)
+        if not good.any():
+            raise ValueError("direct_label: the line has no finite points")
+        x, y = xy[good][-1]
+        kw.setdefault("color", line_or_xy.get_color())
+    else:
+        x, y = line_or_xy
+    kw.setdefault("fontsize", _paper_role_size("annotation", "legend.fontsize"))
+    return ax.annotate(text, xy=(x, y), xytext=(offset_pt, 0.0), textcoords="offset points", ha=ha, va=va,
+                       annotation_clip=False, **kw)
+
+
+def panel_labels(axs, style="(a)", *, loc=(0.03, 0.97), ha="left", va="top", **kw):
+    """Panel letters, the APS (OFFICIAL) marking, at the label size in the same corner of every panel.
+    style: "(a)", "a)", "a", "(A)", "A)" or "A". Returns the Text objects, in axes order."""
+    forms = {"(a)": "({})", "a)": "{})", "a": "{}", "(A)": "({})", "A)": "{})", "A": "{}"}
+    if style not in forms:
+        raise ValueError(f"panel label style must be one of {sorted(forms)}, got {style!r}")
+    upper = style.upper() == style
+    flat = list(np.atleast_1d(axs).ravel()) if not hasattr(axs, "transAxes") else [axs]
+    kw.setdefault("fontsize", _paper_role_size("panel", "axes.titlesize"))
+    out = []
+    for i, ax in enumerate(flat):
+        ch = chr(ord("A" if upper else "a") + i)
+        out.append(ax.text(loc[0], loc[1], forms[style].format(ch), transform=ax.transAxes, ha=ha, va=va, **kw))
+    return out
+
+
+def paper_inset(ax, rect, *, max_ticks=3, **kw):
+    """Inset axes with dense tick labels (6 pt) and at most `max_ticks` ticks per axis (rules.md, recipe 6).
+    rect is [x0, y0, w, h] in axes fractions. For a log inset call plain_log_ticks(inset, ...) afterwards."""
+    from matplotlib import ticker
+    axin = ax.inset_axes(rect, **kw)
+    axin.tick_params(labelsize=_paper_role_size("dense", "xtick.labelsize"))
+    n = max(int(max_ticks) - 1, 1)
+    axin.xaxis.set_major_locator(ticker.MaxNLocator(nbins=n))
+    axin.yaxis.set_major_locator(ticker.MaxNLocator(nbins=n))
+    return axin
+
+
+def plain_log_formatter():
+    """Formatter giving plain decimals (0.1, 1, 10) on a log axis, which avoids the 0.7 script size (recipe 7)."""
+    from matplotlib import ticker
+    return ticker.FuncFormatter(lambda v, _pos: f"{v:g}")
+
+
+def sparse_log_locator(n=4):
+    """Major locator with at most about `n` ticks on a log axis (recipe 7)."""
+    from matplotlib import ticker
+    return ticker.LogLocator(numticks=int(n))
+
+
+def plain_log_ticks(ax, axis="x", n=4):
+    """Apply sparse_log_locator and plain_log_formatter to the x or y axis (or "both") of a log-scaled `ax`."""
+    names = ("x", "y") if axis == "both" else (axis,)
+    for nm in names:
+        if nm not in ("x", "y"):
+            raise ValueError("axis must be 'x', 'y' or 'both'")
+        ax_ = ax.xaxis if nm == "x" else ax.yaxis
+        ax_.set_major_locator(sparse_log_locator(n))
+        ax_.set_major_formatter(plain_log_formatter())
+
+
+# A6. Maths scripts.
+def _mathtext_shrink_module():
+    try:
+        import matplotlib._mathtext as _mt
+        _ = _mt.SHRINK_FACTOR
+        return _mt
+    except (ImportError, AttributeError) as exc:
+        raise RuntimeError("matplotlib._mathtext.SHRINK_FACTOR is missing: this matplotlib has changed its "
+                           "private mathtext constant, so paper_mathtext_shrink cannot be used. "
+                           "Use plain labels or a larger base size instead (rules.md, section 3).") from exc
+
+
+@_contextlib.contextmanager
+def paper_mathtext_shrink(ratio=0.85):
+    """Opt-in context manager setting matplotlib's mathtext script ratio (private constant SHRINK_FACTOR, 0.7 by
+    default) for the drawing done inside it, then restoring it. Mathtext is parsed and cached at draw time, so
+    draw and save inside the block. Raises RuntimeError if matplotlib no longer has the constant."""
+    mt = _mathtext_shrink_module()
+    old = mt.SHRINK_FACTOR
+    mt.SHRINK_FACTOR = float(ratio)
+    try:
+        yield float(ratio)
+    finally:
+        mt.SHRINK_FACTOR = old
+
+
+def min_base_for_scripts(min_pt=None, ratio=0.7):
+    """Smallest base size in points whose sub- and superscripts print at `min_pt` or more (8.571 for 6 pt at 0.7)."""
+    return (PAPER_MIN_PT if min_pt is None else float(min_pt)) / float(ratio)
+
+
+_MATH_SCRIPT_RE = _re.compile(r"\$[^$]*[_^][^$]*\$")
+
+
+def audit_paper_fonts(fig, min_pt=None, ratio=None, *, verbose=True):
+    """Report text below the printed-size floor in `fig`. Prints and returns a list of findings, never raises.
+    Each finding is a dict with kind "small_text" (font size under min_pt) or "math_script_below_minimum" (a mathtext
+    string with _ or ^ whose font size times the script ratio is under min_pt), plus text, size and printed_pt.
+    ratio defaults to the active mathtext script ratio (0.7). Draws the figure once to fill in tick labels."""
+    from matplotlib.text import Text
+    floor = PAPER_MIN_PT if min_pt is None else float(min_pt)
+    findings = []
+    try:
+        if ratio is None:
+            ratio = float(getattr(__import__("matplotlib._mathtext", fromlist=["x"]), "SHRINK_FACTOR", 0.7))
+        try:
+            fig.canvas.draw()
+        except Exception:
+            pass
+        for t in fig.findobj(Text):
+            s = t.get_text()
+            if not t.get_visible() or not s.strip():
+                continue
+            size = float(t.get_fontsize())
+            if size < floor - 1e-9:
+                findings.append({"kind": "small_text", "text": s[:50], "size": size, "printed_pt": size})
+            if _MATH_SCRIPT_RE.search(s) and size * ratio < floor - 1e-9:
+                findings.append({"kind": "math_script_below_minimum", "text": s[:50], "size": size,
+                                 "printed_pt": round(size * ratio, 2)})
+    except Exception as exc:  # an audit must never stop a script
+        findings.append({"kind": "audit_error", "text": repr(exc), "size": None, "printed_pt": None})
+    if verbose:
+        for f in findings:
+            print(f"audit_paper_fonts: {f['kind']}: {f['text']!r} size {f['size']} prints {f['printed_pt']} pt "
+                  f"(floor {floor})")
+        if not findings:
+            print(f"audit_paper_fonts: nothing below {floor} pt")
+    return findings
+
+
+# A7. Fit report.
+def fit_report(fig, path_no_ext, width, *, manifest=None, k_range=(0.85, 1.2), **kw):
+    """save_paper_figure plus a record in a JSON manifest: {figure, width, height, k, residual} per figure, the entry
+    for a figure name replaced when it is saved again. The manifest defaults to fit_report.json beside the figure.
+    Warns if the canvas scale k is outside k_range (rules.md, section 1). Returns what save_paper_figure returns:
+    (width, height, k, residual)."""
+    w, h, k, res = save_paper_figure(fig, path_no_ext, width, **kw)
+    name = os.path.basename(str(path_no_ext))
+    path = manifest or os.path.join(os.path.dirname(os.path.abspath(str(path_no_ext))), "fit_report.json")
+    try:
+        with open(path) as fh:
+            rows = _json.load(fh)
+        if not isinstance(rows, list):
+            rows = []
+    except (OSError, ValueError):
+        rows = []
+    rows = [r for r in rows if r.get("figure") != name]
+    rows.append({"figure": name, "width": float(w), "height": float(h), "k": float(k), "residual": float(res)})
+    with open(path, "w") as fh:
+        _json.dump(rows, fh, indent=1)
+    if not (k_range[0] <= k <= k_range[1]):
+        _warnings.warn(f"fit_report: {name} was scaled by k={k:.3f}, outside {k_range}. Redesign the figsize so k "
+                       f"stays near 1 (rules.md, section 1).", stacklevel=2)
+    return w, h, k, res
+
+
+# A8. Optional PDF fonts (opt-in; only if the journal asks for embedded TrueType).
+def apply_paper_pdf_settings():
+    """Opt-in: embed TrueType (Type 42) in PDF and keep text as text in SVG. Not called by anything here."""
+    plt.rcParams.update({"pdf.fonttype": 42, "svg.fonttype": "none"})

@@ -10,8 +10,9 @@ and First Operator-Resolved Sensitivity Estimates from the Galactic Halo"**
 |---|---|
 | Paper | [arXiv:2608.29546](https://arxiv.org/abs/2608.29546) |
 | Archive | [doi:10.5281/zenodo.21703809](https://doi.org/10.5281/zenodo.21703809) (concept DOI, resolves to the latest version) |
-| Releases | `arXiv_300826` (arXiv v1), `25-09-26` (journal submission version) |
+| Releases | `arXiv_300826` (arXiv v1), `25-09-26` (journal submission version), `211226` (updated manuscript, arXiv v2) |
 | Licence | MIT for code, CC-BY-4.0 for data produced here (see Licence below) |
+| Code | [EFT_Operator_Scan](https://github.com/trinitystenhouse/EFT_Operator_Scan) |
 | Companion | [Totani-Reanalysis](https://github.com/trinitystenhouse/Totani-Reanalysis), the halo analysis whose posterior chains drive the bounds |
 
 This deposit exists to satisfy one sentence of the paper's Data Availability
@@ -33,14 +34,16 @@ All paths are relative to this directory.
 
 ## Redrawing the figures
 
-    bash scripts/reproduce_production.sh          # or: python3 make_paper_results_figures.py
+    bash scripts/reproduce_production.sh
 
-Requires Python 3 with numpy, scipy, matplotlib and contourpy. Nothing else, and
-no environment variables. The five figures are written to `paper_plots/`.
+Requires Python 3 with numpy, scipy, matplotlib and contourpy, at the versions in
+`requirements.txt`. Nothing else, and no environment variables. The six paper
+figures are written to `paper_plots/`. `REPRODUCE.md` gives one command per
+figure, the files each build reads, and the build times.
 
-`--only N` builds a subset of the figures, for any N and in any order, for
-example `python3 make_paper_results_figures.py --only 3`. The output is identical
-to that of the full build.
+Figs. 2 to 6 draw the halo result as the range over four foreground models, read
+from the boundary files in `constraint_boundaries/stage2/`. Fig. 1 needs only the
+code.
 
 `EFT_IGRB_BOUNDARY_SUFFIX` should be left unset: the IGRB grid tag defaults to
 `_profnorm_removalfix_igrbfix2`. Every curve is checked against the `f_bin`
@@ -50,11 +53,12 @@ recorded in its own grid, and a grid with inconsistent binning aborts the build.
 
 | directory | files | what it is |
 |---|---|---|
-| (root) | 6 + 3 | the figure and overlay scripts, plus `README.md`, `LICENSE` and `MANIFEST.tsv` |
-| `core/` | 11 | the analysis library: cross sections, kinematics, removal, bin geometry, ROI recovery, spectra |
+| (root) | 6 + 7 | the figure and overlay scripts, plus `README.md`, `REPRODUCE.md`, `CHANGELOG.md`, `LICENSE`, `MANIFEST.tsv`, `requirements.txt` and `.gitignore` (`.zenodo.json` and `CITATION.cff` are counted in the root too) |
+| `core/` | 13 | the analysis library: cross sections, kinematics, removal, bin geometry, ROI recovery, spectra, co-spatial transport, units |
 | `constraint_generation/` | 1 | `make_data_driven_scattering_limits.py`, the constraint-scan driver |
-| `helpers/` | 2 | the plotting style module imported by every figure script |
-| `constraints_data/` | 57 | the loader, the digitised external limit curves, and `PROVENANCE.tsv` |
+| `helpers/` | 3 | the plotting style module imported by every figure script, and the range-over-contours helper |
+| `constraints_data/` | 65 | the loader, the digitised and tabulated external limit curves (62 text files), and `PROVENANCE.tsv` |
+| `paper_plots/` | 7 | the six paper figures as PDF, and the combined two-panel form of Figs. 5 and 6 |
 | `data/` | 2 | Slatyer 2016 energy-deposition efficiency tables, used by the CMB comparison |
 | `constraint_boundaries/` | 15 | the thirteen production 90% CL grids, plus two auxiliary curves Fig. 3 draws |
 | `constraint_boundaries/toys/` | 26 | the four toy scripts and the calibration and expected-band outputs |
@@ -62,7 +66,7 @@ recorded in its own grid, and a grid with inconsistent binning aborts the build.
 
 Every code file is the production version used for the paper; checksums are
 listed in `MANIFEST.tsv`. The deposit contains the code and data required for the
-five figures, the thirteen grids and the toy outputs. The dwarf-spheroidal data
+six figures, the thirteen grids and the toy outputs. The dwarf-spheroidal data
 path is not included, so `--dataset dsph` will not run; the paper derives no dSph
 bound (Sec. II E, Sec. V C).
 
@@ -149,21 +153,22 @@ redraw the figures. Regenerating the grids or the toys does require them, and
 
 ## The digitised external limit curves
 
-`constraints_data/` holds 54 text files of **other groups' published limits,
-digitised by us** from their figures, together with the loader that reads them.
-They are what Figs. 3 and 5 draw as comparison curves, and the build reads 53 of
-the 54 (the remaining file is a directory README).
+`constraints_data/` holds 62 text files, 61 curves of **other groups' published
+limits, digitised or tabulated by us** from their figures and data tables, and one
+directory README, together with the loader that reads them. They are what Figs. 3
+and 5 draw as comparison curves, and the build reads all 61.
 
 `constraints_data/PROVENANCE.tsv` gives, for every curve: the source as recorded
 in that file's own header, its arXiv identifier, the figure it was digitised
-from, and its status in the pipeline. All 53 curves carry a source header; 50 of
-them carry an arXiv identifier. The statuses are:
+from, and its status in the pipeline. All 61 curves carry a source header. The
+statuses are:
 
 | status | files | meaning |
 |---|---|---|
 | loaded | 36 | read into the registry and available to the figures |
 | refused by the loader guard | 15 | read, then REFUSED and never plotted, because the header does not establish a verifiable digitisation (for example `anapole/hambye_2021_anapole.txt`, whose header records that the arXiv number it once carried was a placeholder). They are shipped because the loader reads them and prints its refusal, so the deposit reproduces the published console output exactly, and because the refusal is itself part of the provenance record |
 | registered, not loaded | 2 | listed in the registry but not loaded into any panel |
+| read by the light-scalar functions | 8 | NA62, Belle II, LEP, Winkler 2019 and DarkSide-50 curves read by `make_uv_translation_bounds.py` for Fig. 5 |
 
 **These are other people's numbers.** Our digitisation carries our reading error,
 not theirs. Anyone using a curve from this deposit should cite the source paper
@@ -172,10 +177,11 @@ given in `PROVENANCE.tsv`, not this deposit.
 ## Clean-room check
 
 This deposit was copied to an empty directory with nothing else on the path and
-all five figures were rebuilt there, with no environment variables set and no
-access to the analysis repository. Each is **byte-identical** (PNG) and
-identical in PDF content stream to the figure in the manuscript; the PDFs differ
-only in their embedded creation timestamps.
+all six figures were rebuilt there, with no environment variables set and no
+access to the analysis repository, using the library versions in `requirements.txt`.
+Each rebuilt PDF is identical to the figure in `paper_plots/` once the two
+date stamps in the PDF header are ignored. A file-access trace of each build
+shows that it opens only files of this deposit.
 
 ## Licence
 
@@ -185,7 +191,7 @@ only in their embedded creation timestamps.
 |---|---|
 | the code (every `.py` and `.sh`) | MIT |
 | the data this work produced -- the thirteen grids, the toy calibration and expected-band outputs, `MANIFEST.tsv`, this README | CC-BY-4.0 |
-| third-party material -- the 53 digitised curves in `constraints_data/` and the two Slatyer 2016 tables in `data/` | not ours to license; cite the source paper given in `constraints_data/PROVENANCE.tsv` |
+| third-party material -- the 61 digitised or tabulated curves in `constraints_data/` and the two Slatyer 2016 tables in `data/` | not ours to license; cite the source paper given in `constraints_data/PROVENANCE.tsv` |
 
 The per-bin posterior chains are not in this deposit and are covered by the
 companion paper's terms.
@@ -196,9 +202,8 @@ stated in `LICENSE`.
 
 ## Provenance and integrity
 
-`MANIFEST.tsv` lists the relative path, size in bytes and SHA-256 of every file
-in this deposit. `CITATION.cff` and `.zenodo.json` are repository metadata and
-are not part of the manifest.
+`MANIFEST.tsv` lists the relative path, MD5 checksum and size in bytes of every
+file in this deposit except `MANIFEST.tsv` itself.
 
 ## Citation
 

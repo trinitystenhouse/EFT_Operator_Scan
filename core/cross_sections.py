@@ -43,22 +43,30 @@ def get_weak_y_eff(mchi):
 
 def f_scalar(tau):
     """
-    f(τ) loop function.
-    Works for scalar or numpy array τ (real or complex).
+    f(tau) loop function, tau = 4 m^2 / q^2.
+    tau >= 1: arcsin branch; 0 < tau < 1: timelike above threshold (complex);
+    tau < 0: spacelike (q^2 = t < 0), real, -1/4 ln^2((r+1)/(r-1)), r = sqrt(1 - tau).
+    Works for scalar or numpy array tau.
     """
     tau_arr = np.asarray(tau, dtype=complex)
     out = np.zeros_like(tau_arr, dtype=complex)
+    re = tau_arr.real
 
-    mask_real = tau_arr.real >= 1.0
+    mask_real = re >= 1.0
     if np.any(mask_real):
         out[mask_real] = np.arcsin(1.0 / np.sqrt(tau_arr[mask_real]))**2
 
-    mask_cmplx = ~mask_real
-    if np.any(mask_cmplx):
-        root = np.sqrt(1.0 - tau_arr[mask_cmplx])
-        out[mask_cmplx] = -0.25 * (
+    mask_above = (re > 0.0) & (re < 1.0)
+    if np.any(mask_above):
+        root = np.sqrt(1.0 - tau_arr[mask_above])
+        out[mask_above] = -0.25 * (
             np.log((1 + root) / (1 - root)) - 1j*np.pi
         )**2
+
+    mask_space = re < 0.0
+    if np.any(mask_space):
+        root = np.sqrt(1.0 - re[mask_space])
+        out[mask_space] = -0.25 * np.log((root + 1.0) / (root - 1.0))**2
 
     if np.ndim(tau) == 0:
         return out.item()
@@ -81,8 +89,9 @@ def IW_IF_from_t(t, mW_, mferm_, eps=1e-18):
     IF = np.zeros_like(t, dtype=complex)
     safe = ~np.isclose(t, 0.0, atol=eps, rtol=0.0)
     if np.any(safe):
-        betaW = -4.0*(mW_**2)/t[safe]
-        betaf = -4.0*(mferm_**2)/t[safe]
+        # q^2 = t < 0 in the scattering channel: spacelike branch, tau = 4 m^2 / t.
+        betaW = 4.0*(mW_**2)/t[safe]
+        betaf = 4.0*(mferm_**2)/t[safe]
         IW[safe] = A1(betaW)
         IF[safe] = A1_over2(betaf)
     return (IW.item(), IF.item()) if IW.ndim == 0 else (IW, IF)

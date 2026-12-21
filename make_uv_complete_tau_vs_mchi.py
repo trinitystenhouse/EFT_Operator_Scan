@@ -41,17 +41,23 @@ SIN_THETA_MAX = 0.33
 Y_CHI_PERT_MAX = np.sqrt(4.0 * np.pi)
 Y_EFF_MAX = (ALPHA / (np.pi * V_EW)) * Y_CHI_PERT_MAX * SIN_THETA_MAX
 
-E_GAMMA = 175.0               # GeV -- top-quark loop peak (tau_top = 4 m_top^2/|t| ~ 1
-                              #        in backscattering at m_chi >> E_gamma), where the
-                              #        H -> gamma gamma form factor plateau maximises.
+E_GAMMA = 169.0               # GeV -- centre of the highest retained halo energy bin
+                              #        (169.3 GeV log-centre). tau_max rises with photon
+                              #        energy across the retained band at every m_chi, so
+                              #        this bin carries the largest signal.
 J_COSMO = 1.37e22             # GeV / cm^2
 GEV2_TO_CM2 = 3.8938e-28
 
-# Galactic Centre NFW baseline, matching the convention in tau_vs_mchi.py.
-KPC_TO_CM = 3.0857e21
-RHO_S_NFW = 0.184             # GeV / cm^3
-R_S_NFW_KPC = 24.42           # kpc
-R_SUN_KPC = 8.5               # kpc
+# Galactic baseline: a constant-density column from the Sun to the Galactic Centre.
+# The density is the halo model's own local value, the NFW of the halo template
+# (rho_s, r_s) evaluated at the template's Sun position R_sun. rho_s is the halo
+# template's 8.1e6 Msun / kpc^3 in GeV / cm^3 with the Msun kpc^-3 to GeV cm^-3
+# constant from CODATA/IAU constants (core/units.py).
+from core.attenuation_eft import rho_s_GeV as _RHO_S_GEV  # noqa: E402
+from core.units import KPC_TO_CM  # noqa: E402
+RHO_S_NFW = _RHO_S_GEV        # GeV / cm^3, halo-template NFW (0.30751)
+R_S_NFW_KPC = 21.0            # kpc
+R_SUN_KPC = 8.0               # kpc, halo-template Sun position
 
 MCHI_MIN = 1.0                # GeV
 MCHI_MAX = 1.0e19             # GeV
@@ -153,18 +159,35 @@ def parse_args():
 # Higgs -> gamma gamma loop form factors
 # ---------------------------------------------------------------------------
 def loop_f(tau):
-    """Analytic-continuation helper for the H -> gamma gamma form factors."""
-    tau = np.asarray(tau, dtype=complex)
-    out = np.zeros_like(tau, dtype=complex)
+    """Scalar triangle function f(tau), tau = 4 m^2 / q^2, on all three branches.
 
-    above = tau.real >= 1.0
-    if np.any(above):
-        out[above] = np.arcsin(1.0 / np.sqrt(tau[above])) ** 2
+    tau >= 1    : arcsin^2(tau^{-1/2})                     timelike, below threshold
+    0 < tau < 1 : -1/4 [ln((1+r)/(1-r)) - i pi]^2          timelike, above threshold
+    tau < 0     : -1/4 [ln((r+1)/(r-1))]^2  (real)         spacelike, q^2 = t < 0
+    with r = sqrt(1 - tau). tau must be real (a complex-typed array with zero
+    imaginary part is accepted).
+    """
+    tau = np.asarray(tau)
+    if np.iscomplexobj(tau):
+        if np.any(tau.imag != 0.0):
+            raise ValueError("loop_f expects real tau = 4 m^2 / q^2")
+        tau = tau.real
+    tau = tau.astype(float)
+    out = np.zeros(tau.shape, dtype=complex)
 
-    below = ~above
+    below = tau >= 1.0
     if np.any(below):
-        root = np.sqrt(1.0 - tau[below])
-        out[below] = -0.25 * (np.log((1.0 + root) / (1.0 - root)) - 1j * np.pi) ** 2
+        out[below] = np.arcsin(1.0 / np.sqrt(tau[below])) ** 2
+
+    above = (tau > 0.0) & (tau < 1.0)
+    if np.any(above):
+        root = np.sqrt(1.0 - tau[above])
+        out[above] = -0.25 * (np.log((1.0 + root) / (1.0 - root)) - 1j * np.pi) ** 2
+
+    space = tau < 0.0
+    if np.any(space):
+        root = np.sqrt(1.0 - tau[space])
+        out[space] = -0.25 * np.log((root + 1.0) / (root - 1.0)) ** 2
 
     return out.item() if out.ndim == 0 else out
 
@@ -198,24 +221,49 @@ def mandelstam_t_exact(mchi, e_gamma, theta):
     return -2.0 * e_gamma**2 * one_minus_cos * recoil
 
 
+def lab_phase_space_factor(mchi, e_gamma, theta):
+    """Two-body factor of dsigma/dOmega_lab for a target at rest.
+
+    dsigma/dOmega_lab = |M|^2 (omega'/omega)^2 / (64 pi^2 m^2)
+                      = |M|^2 / (64 pi^2 (m + omega (1 - cos theta))^2),
+    which reduces to the centre-of-momentum form |M|^2 / (64 pi^2 s) only for
+    m >> omega.
+    """
+    return 1.0 / (64.0 * np.pi**2 * (mchi + e_gamma * (1.0 - np.cos(theta))) ** 2)
+
+
+def spin_averaged_photon_factor(t):
+    """Photon-side factor of the spin-averaged |M|^2 for gamma chi -> gamma chi.
+
+    For a Dirac chi with L containing -y_chi sin(theta) h chibar chi, the h gamma gamma
+    vertex (c/4) h F F with c = alpha A / (2 pi v), and y_eff = alpha y_chi
+    sin(theta) / (pi v), averaging over the initial chi spins and photon
+    polarisations and summing over the final ones gives
+        <|M|^2> = y_eff^2 (t^2/8) (2 m^2 - t/2) |A|^2 / D,
+    with D the Breit-Wigner denominator. This returns the t^2/8.
+    """
+    return t**2 / 8.0
+
+
 def higgs_portal_dsigma_domega(theta, mchi, e_gamma=E_GAMMA, y_eff=Y_EFF_MAX):
-    """Differential cross section in GeV^-2 sr^-1."""
+    """Lab-frame differential cross section in GeV^-2 sr^-1 (target at rest)."""
     t = mandelstam_t_exact(mchi, e_gamma, theta)
     abs_t = max(abs(t), 1e-300)
-    s = mandelstam_s_lab(mchi, e_gamma)
 
-    tau_w = 4.0 * M_W**2 / abs_t
-    tau_top = 4.0 * M_TOP**2 / abs_t
+    # The Higgs line carries q^2 = t < 0 in the scattering channel, so the
+    # form factors are evaluated on the spacelike branch, tau = 4 m^2 / t < 0.
+    tau_w = -4.0 * M_W**2 / abs_t
+    tau_top = -4.0 * M_TOP**2 / abs_t
     amp = form_factor_w(tau_w) + N_C_TOP * Q_TOP**2 * form_factor_fermion(tau_top)
     amp2 = float((amp * np.conjugate(amp)).real)
 
     propagator = (2.0 * mchi**2 - 0.5 * t) / ((t - M_H**2) ** 2 + M_H**2 * GAMMA_H**2)
     return (
         y_eff**2
-        * (3.0 * t**2 / 8.0)
+        * spin_averaged_photon_factor(t)
         * propagator
         * amp2
-        / (64.0 * np.pi**2 * s)
+        * lab_phase_space_factor(mchi, e_gamma, theta)
     )
 
 
@@ -260,16 +308,14 @@ def rho_nfw(r_kpc):
     return RHO_S_NFW / (x * (1.0 + x) ** 2)
 
 
+def rho_sun():
+    """Local density of the halo model at R_sun, in GeV / cm^3 (0.42329)."""
+    return float(rho_nfw(R_SUN_KPC))
+
+
 def galactic_j_factor():
-    l_los = np.concatenate(
-        [
-            np.linspace(0.001, 0.5, 20_000),
-            np.linspace(0.5, R_SUN_KPC, 20_000),
-        ]
-    )
-    r_los = np.sqrt(l_los**2 + R_SUN_KPC**2 - 2.0 * l_los * R_SUN_KPC)
-    r_los = np.maximum(r_los, 0.001)
-    return np.trapz(rho_nfw(r_los), l_los * KPC_TO_CM)
+    """Constant-density column from the Sun to the Galactic Centre, rho_sun * R_sun (GeV / cm^2)."""
+    return rho_sun() * R_SUN_KPC * KPC_TO_CM
 
 
 def tau_from_sigma(mchi, sigma_gev2, j_factor):

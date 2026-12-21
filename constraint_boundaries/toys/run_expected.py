@@ -32,10 +32,10 @@ Each operator draws from its own stream, spawned from SEED in --ops order, so
 that command reproduces the file only with rayleigh_even as the sole --ops entry.
 --out-dir writes the expected_band_*.npz files elsewhere (default: this directory).
 
-REVISED 2026-09-14. Previously the per-toy contour was the last excluded GRID
-cell (quantised in 0.1-dex steps, coarser than the band itself), percentiles
-dropped no-contour toys (nanpercentile), and the calibrated threshold was a
-hard-coded 3.84. expected_contour_<op>.npz is superseded by expected_band_<op>.npz.
+Method notes. The per-toy contour is the production upper envelope, not the last
+excluded grid cell (which is quantised in 0.1-dex steps, coarser than the band
+itself). Percentiles keep no-contour toys, and the calibrated threshold is read
+from coverage.npz. The output is expected_band_<op>.npz.
 """
 import sys
 import argparse
@@ -45,7 +45,8 @@ from pathlib import Path
 _HERE = Path(__file__).resolve().parent
 _REPO = _HERE.parents[1]
 sys.path.insert(0, str(_HERE)); sys.path.insert(0, str(_REPO)); sys.path.insert(0, str(_REPO.parent))
-from _toy_common import load_toy_inputs, profiled_chi2, envelope_contour, profile_tag   # noqa: E402
+from _toy_common import (load_toy_inputs, profiled_chi2, profiled_chi2_whitened, envelope_contour,  # noqa: E402
+                         profile_tag)
 
 SEED = 20260809
 BOUNDARY_SUFFIX = "_profnorm_removalfix"
@@ -89,8 +90,24 @@ def main():
                     help="halo posterior; needs toy_grid_<op><tag>.npz from run_calibration.py --profile")
     ap.add_argument("--chi2-check-tol", type=float, default=1e-4,
                     help="start-up check: max|chi2_toy/chi2_production - 1| allowed (default 1e-4)")
+    ap.add_argument("--chi2-check-whitened", action="store_true",
+                    help="start-up check: form the rebuilt chi2 with profiled_chi2_whitened (sums of (model/sigma)^2, "
+                         "the arithmetic of the reference grids); the toys and the Asimov contour are unchanged")
     ap.add_argument("--out-dir", type=Path, default=_HERE,
                     help="directory for expected_band_*.npz (default: this directory)")
+    ap.add_argument("--grid-dir", type=Path, default=_HERE, help="where toy_grid_<op><tag><grid-suffix>.npz is read")
+    ap.add_argument("--grid-suffix", default="", help="suffix of the tau cache files, e.g. '_v1'")
+    ap.add_argument("--suffix", default="", help="appended to the output file name, e.g. '_test'")
+    ap.add_argument("--coverage-file", type=Path, default=None,
+                    help="signal-hypothesis calibration for the calibrated thresholds (default: coverage.npz "
+                         "here, rho^2 only)")
+    ap.add_argument("--chi2-reference", type=Path, default=None,
+                    help="npz holding the chi2 grid the rebuilt Asimov grid is checked against (key 'chi2' or "
+                         "'chi2_grid'); default: the production file")
+    ap.add_argument("--contour-reference", type=Path, default=None,
+                    help="npz holding the reference contour (keys mchi_GeV, lambda_GeV, or boundary_profiled "
+                         "(n, 2)); default: the production file")
+    ap.add_argument("--check-only", action="store_true", help="run the start-up checks and stop")
     a = ap.parse_args()
     tag = profile_tag(a.profile)
 
@@ -98,9 +115,9 @@ def main():
     nb, ns = phi_chain.shape
     # coverage.npz is the signal-hypothesis calibration on the rho^2 posterior,
     # so other profiles get the nominal-threshold configurations only.
-    cov_path = _HERE / "coverage.npz"
+    cov_path = _HERE / "coverage.npz" if a.coverage_file is None else a.coverage_file
     thr = {"a_nominal": ("a", 4.61), "b_nominal": ("b", 4.61)}
-    if cov_path.exists() and not tag:
+    if cov_path.exists() and (not tag or a.coverage_file is not None):
         cv = np.load(cov_path)
         if "q90_b" in cv.files:
             thr["a_calibrated"] = ("a", float(np.median(cv["q90"])))
@@ -110,20 +127,29 @@ def main():
 
     streams = dict(zip(a.ops, np.random.SeedSequence(SEED).spawn(len(a.ops))))
     for op in a.ops:
-        g = np.load(_HERE / f"toy_grid_{op}{tag}.npz")
+        g = np.load(a.grid_dir / f"toy_grid_{op}{tag}{a.grid_suffix}.npz")
         M, L, tau_ref, p = g["M"], g["L"], g["tau_ref"], float(g["p"])
         prod_path = (_REPO / "constraint_boundaries" /
                      f"mcmc_{a.profile}_halo_raw_attenuation_{NPZ[op]}{BOUNDARY_SUFFIX}_90cl.npz")
-        d = np.load(prod_path, allow_pickle=True)
+        d = dict(np.load(prod_path, allow_pickle=True))
+        if a.chi2_reference is not None:
+            ref = np.load(a.chi2_reference)
+            d["chi2_grid"] = ref["chi2"] if "chi2" in ref.files else ref["chi2_grid"]
+        if a.contour_reference is not None:
+            ref = np.load(a.contour_reference)
+            bnd = ref["boundary_profiled"] if "boundary_profiled" in ref.files else \
+                np.column_stack([ref["mchi_GeV"], ref["lambda_GeV"]])
+            d["mchi_GeV"], d["lambda_GeV"] = bnd[:, 0], bnd[:, 1]
         T = tau_ref[:, None, :] * L[None, :, None] ** (-p)
 
         # ---- start-up checks: same chi2 grid, same contour as production -----
         c_as = profiled_chi2(phi_true, phi_true * np.exp(-T), sig)
+        c_chk = profiled_chi2_whitened(phi_true, phi_true * np.exp(-T), sig) if a.chi2_check_whitened else c_as
         pc = d["chi2_grid"].astype(float)
         ok = np.isfinite(pc) & (pc > 1e-3) & (pc < 1e3)
-        chi2_dev = float(np.max(np.abs(c_as[ok] / pc[ok] - 1)))
+        chi2_dev = float(np.max(np.abs(c_chk[ok] / pc[ok] - 1)))
         if a.chi2_check_tol != 1e-4:
-            print(f"  [{op}] max|dchi2| abs = {float(np.max(np.abs(c_as[ok] - pc[ok]))):.2e}; "
+            print(f"  [{op}] max|dchi2| abs = {float(np.max(np.abs(c_chk[ok] - pc[ok]))):.2e}; "
                   f"chi2 check tolerance {a.chi2_check_tol:.0e}")
         x_eval, y_as = envelope_contour(M, L, c_as - c_as.min(), 4.61)
         lam_asimov = 10 ** y_as
@@ -136,6 +162,8 @@ def main():
               f"envelope vs extractor {contour_dev:.1e} dex; vs production contour {prod_dev:.1e} dex")
         if chi2_dev > a.chi2_check_tol or contour_dev > 1e-6 or prod_dev > 1e-4:
             raise RuntimeError(f"{op}: toy grid does not reproduce the {BOUNDARY_SUFFIX} production grid")
+        if a.check_only:
+            continue
 
         # ---- toys -------------------------------------------------------------
         rng = np.random.default_rng(streams[op])
@@ -158,7 +186,9 @@ def main():
         rec = dict(m_GeV=10 ** x_eval, lam_asimov=lam_asimov, percentiles=np.array(PCTS),
                    ntoy=a.ntoy, seed=SEED, boundary_suffix=BOUNDARY_SUFFIX,
                    halo_profile=a.profile, production_file=prod_path.name,
-                   scan_penalty_p90=np.percentile(D, 90))
+                   scan_penalty_p90=np.percentile(D, 90), grid_file_suffix=a.grid_suffix,
+                   chi2_reference=str(a.chi2_reference), contour_reference=str(a.contour_reference),
+                   coverage_file=str(cov_path))
         for k, (stat, th) in thr.items():
             pct, err = percentiles_with_error(lam[k])
             rec[f"{k}_pct"], rec[f"{k}_pct_err_dex"], rec[f"{k}_threshold"] = pct, err, th
@@ -169,7 +199,7 @@ def main():
         # plotting keys: production statistic and threshold
         P = rec["a_nominal_pct"]
         rec.update(lam_lo95=P[0], lam_lo68=P[1], lam_med=P[2], lam_hi68=P[3], lam_hi95=P[4])
-        out = Path(a.out_dir) / f"expected_band_{op}{tag}.npz"
+        out = Path(a.out_dir) / f"expected_band_{op}{tag}{a.suffix}.npz"
         np.savez_compressed(out, **rec)
 
         # ---- summary ------------------------------------------------------------

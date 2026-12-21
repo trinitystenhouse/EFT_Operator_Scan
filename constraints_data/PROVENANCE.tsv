@@ -53,3 +53,11 @@ rayleigh_scalar/rayleigh_CW0_FERMI_single_line.txt	refused by the loader guard	C
 rayleigh_scalar/rayleigh_CW0_LZ2022.txt	loaded	D. Barducci, D. Buttazzo, A. Dondarini, R. Franceschini, G. Marino,	2501.09073	FIGURE 1
 rayleigh_scalar/rayleigh_CW0_XLZD200ty.txt	loaded	D. Barducci, D. Buttazzo, A. Dondarini, R. Franceschini, G. Marino,	2501.09073	FIGURE 1
 rayleigh_scalar/rayleigh_CW0_thermal_relic.txt	loaded	D. Barducci, D. Buttazzo, A. Dondarini, R. Franceschini, G. Marino,	2501.09073	FIGURE 1
+light_scalar/winkler2019_visible_ceiling.txt	read by make_uv_translation_bounds.light_scalar_*	Winkler 2019, Phys. Rev. D 99, 015018 - Fig. 8, lower edge of the excluded union connected to sin(theta) = 0.33 (raster digitisation)	1809.01876	Fig. 8
+light_scalar/winkler2019_bbn_floor.txt	read by make_uv_translation_bounds.light_scalar_*	Winkler 2019, Phys. Rev. D 99, 015018 - Fig. 8, upper edge of the BBN region (raster digitisation)	1809.01876	Fig. 8
+light_scalar/lep2003_fig10a_xi2.txt	read by make_uv_translation_bounds.light_scalar_*	LEP Higgs Working Group 2003, Phys. Lett. B 565, 61 - Fig. 10(a), observed xi^2 (vector extraction)	hep-ex/0306033	Fig. 10(a)
+light_scalar/na62_2021_kpix_sin2theta.txt	read by make_uv_translation_bounds.light_scalar_*	NA62 2021, JHEP 06 (2021) 093 - HEPData ins1854186 Table 3 (tabulated)	2103.15389	Fig. 9 right
+light_scalar/belle2_2023_bks_sintheta.txt	read by make_uv_translation_bounds.light_scalar_*	Belle II 2023, Phys. Rev. D 108, L111104 - HEPData ins2665757 scalar model excluded region (tabulated)	2306.02830	Fig. 3
+light_scalar/ds50_2023_migdal_si.txt	read by make_uv_translation_bounds.ds50_migdal_sigma_si	DarkSide-50 2023, Phys. Rev. Lett. 130, 101001 - Fig. 3, NQ and QF observed limits (vector extraction)	2207.11967	Fig. 3
+light_scalar/na62_2025_kpix_sin2theta.txt	read by make_uv_translation_bounds.light_scalar_*	NA62 2025, JHEP (2025) - HEPData ins2953428 v2 table t14 (tabulated), BC4 model, K+ -> pi+ X_inv	2507.17286	Fig. 9(d)
+light_scalar/na62_2025_kpimumu_sin2theta.txt	read by make_uv_translation_bounds.light_scalar_*	NA62 2025, JHEP (2025) - HEPData ins2953428 v2 table t15 (tabulated), BC4 model, K+ -> pi+ mu+ mu-	2507.17286	Fig. 9(d)

@@ -297,6 +297,31 @@ class ReshapingConfig:
     # 2026-09-15 it was fixed at 2 for every profile.
     roi_emissivity_power: float = 2.0
 
+    # Dark matter column entering tau = K sigma / m_chi when no
+    # tau_prefactor_override is given (the halo).
+    #   "cospatial" : emission co-spatial with the scatterers; each photon
+    #                 crosses only the column from its production point to the
+    #                 observer, weighted by rho^roi_emissivity_power, with the
+    #                 sightlines weighted by solid angle (cos b). Production
+    #                 setting.
+    #   "cospatial_unweighted" : the same column with equal weights on the nodes
+    #                 of l_grid x b_grid (production setting 2026-11-11 to
+    #                 2026-11-13; K = 1.933e22 / 2.168e22 GeV/cm^2 for rho^2 /
+    #                 rho^2.5); kept for comparison with earlier results.
+    #   "full_v1"   : each sightline's whole column to the far-side virial
+    #                 radius, weighted by rho^2 for every profile. Reproduces
+    #                 the grids of arXiv:2608.29546 v1 together with
+    #                 density_constant="v1".
+    column_model: str = "cospatial"
+
+    # Msun kpc^-3 to GeV cm^-3 constant of the dark matter density (core/units.py).
+    #   "standard" : from CODATA/IAU constants, 3.796434901e-8. Production setting.
+    #   "v1"       : 3.817e-8, the v1 constant for reproducing the published grids
+    #                and the stored results made with it. Every column (and so
+    #                tau) is linear in it.
+    # Not used when tau_prefactor_override is given.
+    density_constant: str = "standard"
+
     # Energy / spectrum
     # Defaults resolve the halo spectrum lazily (core.attenuation_eft), so a
     # config that carries its own spectrum -- which is every config the figure
@@ -550,6 +575,7 @@ def smooth_nfw_sigma_v_from_norm(
     m_ann_GeV: float,
     *,
     J_pole_Msun2_kpc5: float = 8.93e14,
+    density_constant: str = "standard",
 ) -> float:
     """
     Convert the fitted E^2 dN/dE template amplitude into <sigma v>.
@@ -567,13 +593,14 @@ def smooth_nfw_sigma_v_from_norm(
 
         fitted_norm = 1000 * <sigma v> * J_pole / (8 pi m_chi^2).
 
-    Returns <sigma v> in cm^3 s^-1.
+    density_constant selects the Msun kpc^-3 to GeV cm^-3 constant ("standard"
+    or "v1", core/units.py). Returns <sigma v> in cm^3 s^-1.
     """
-    MSUN_KPC3_TO_GEV_CM3 = 3.817e-8
-    KPC_TO_CM = 3.0857e21
+    from core.units import KPC_TO_CM, msun_kpc3_to_gev_cm3
+
     J_pole_GeV2_cm5 = (
         float(J_pole_Msun2_kpc5)
-        * MSUN_KPC3_TO_GEV_CM3**2
+        * msun_kpc3_to_gev_cm3(density_constant)**2
         * KPC_TO_CM
     )
     return float(fitted_norm) * 8.0 * np.pi * float(m_ann_GeV)**2 / (
@@ -668,6 +695,23 @@ def resolve_f_bin(f_bin, E_bins) -> np.ndarray:
     return f
 
 
+def roi_column_prefactor(cfg: ReshapingConfig) -> float:
+    """Column prefactor K [GeV/cm^2] for this config (see ReshapingConfig.column_model)."""
+    if cfg.tau_prefactor_override is not None:
+        return float(cfg.tau_prefactor_override)
+    model = getattr(cfg, "column_model", "cospatial")
+    dc = getattr(cfg, "density_constant", "standard")
+    if model in ("cospatial", "cospatial_unweighted"):
+        return roi_tau_prefactor(cfg.l_grid, cfg.b_grid, column="cospatial",
+                                 power=float(getattr(cfg, "roi_emissivity_power", 2.0)),
+                                 weighting="solid_angle" if model == "cospatial" else "uniform",
+                                 density_constant=dc)
+    if model == "full_v1":
+        return roi_tau_prefactor(cfg.l_grid, cfg.b_grid, column="full", power=2.0, density_constant=dc)
+    raise ValueError(
+        f"column_model must be 'cospatial', 'cospatial_unweighted' or 'full_v1', got {model!r}")
+
+
 def compute_tau_spectrum(cfg: ReshapingConfig, *, arm: str = "attenuation") -> np.ndarray:
     """Optical depth for the requested ARM.  See _tau_closed_form for why the
     two arms must not share a definition."""
@@ -728,10 +772,7 @@ def _tau_closed_form(cfg: ReshapingConfig, *, arm: str) -> np.ndarray:
                                       cfg.Lambda, x_roi=x_roi,
                                       closed_channel="zero", **kwargs)
 
-    if cfg.tau_prefactor_override is not None:
-        K = float(cfg.tau_prefactor_override)
-    else:
-        K = roi_tau_prefactor(cfg.l_grid, cfg.b_grid)
+    K = roi_column_prefactor(cfg)
     return np.asarray((K / cfg.m_chi) * sigma, dtype=float)
 
 
@@ -828,10 +869,7 @@ def _compute_tau_spectrum_linear_grid(cfg: ReshapingConfig) -> np.ndarray:
         dsig = np.where(np.isfinite(dsig) & (dsig >= 0.0), dsig, 0.0)
         sigma_tot = 2.0 * np.pi * np.trapezoid(dsig, cos_theta_vals, axis=1)
 
-        if cfg.tau_prefactor_override is not None:
-            K = float(cfg.tau_prefactor_override)
-        else:
-            K = roi_tau_prefactor(cfg.l_grid, cfg.b_grid)
+        K = roi_column_prefactor(cfg)
         tau = (K / cfg.m_chi) * sigma_tot
 
     else:
@@ -847,7 +885,7 @@ def _compute_tau_spectrum_linear_grid(cfg: ReshapingConfig) -> np.ndarray:
             c_p=cfg.c_p,
             c_phi=cfg.c_phi,
             majorana=cfg.majorana,
-            K_override=cfg.tau_prefactor_override,
+            K_override=roi_column_prefactor(cfg),
         )
 
     return np.asarray(tau, dtype=float)
@@ -1411,10 +1449,12 @@ def scan_reshaping_chi2(
     kernel_nodes: str = "linear_cos",
     roi_recovery_model: str = "cone",
     roi_emissivity_power: float = 2.0,
+    column_model: str = "cospatial",
     sigma_model: str = "linear_grid",
     x_roi: float | None = None,
     f_bin: float | np.ndarray | None = None,
     verbose: bool = True,
+    density_constant: str = "standard",
 ) -> dict:
     """
     Scan (m_chi, Lambda) and compute chi^2 under both reshaping and
@@ -1435,6 +1475,8 @@ def scan_reshaping_chi2(
     roi_half_angle_deg : ROI half-angle for recovery fraction (if apply_roi_weight)
     also_compute_attenuation : also run the simple attenuation chi2 for comparison
     verbose : print progress
+    density_constant : Msun kpc^-3 to GeV cm^-3 constant of the column ("standard"
+        or "v1", see ReshapingConfig.density_constant)
 
     Returns
     -------
@@ -1506,6 +1548,8 @@ def scan_reshaping_chi2(
                 kernel_nodes=kernel_nodes,
                 roi_recovery_model=roi_recovery_model,
                 roi_emissivity_power=roi_emissivity_power,
+                column_model=column_model,
+                density_constant=density_constant,
                 sigma_model=sigma_model,
                 x_roi=x_roi,
                 f_bin=_f_bin_resolved,
@@ -1550,6 +1594,8 @@ def scan_reshaping_chi2(
         "kernel_nodes": kernel_nodes,
         "roi_recovery_model": roi_recovery_model,
         "roi_emissivity_power": roi_emissivity_power,
+        "column_model": column_model,
+        "density_constant": density_constant,
         "sigma_model": sigma_model,
         "f_bin": _f_bin_resolved,
         "f_bin_mode": "derived" if f_bin is None else "override",
