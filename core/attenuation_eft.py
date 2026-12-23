@@ -373,9 +373,9 @@ def lab_dsigma_prefactor(mchi, omega, theta):
     Lab-frame two-body phase-space prefactor for gamma + chi(rest) -> gamma + chi.
 
     For target-at-rest Compton kinematics, dσ/dΩ_lab carries an extra
-    (omega'/omega)^2 recoil Jacobian and m_chi^2 in the denominator.  Using
-    the CM expression 1/(64π²s) directly with the lab scattering angle gives
-    the wrong angular/energy weighting once omega/m_chi is not tiny.
+    (omega'/omega)^2 recoil Jacobian and m_chi^2 in the denominator.  The
+    centre-of-momentum factor 1/(64π²s) applies with the centre-of-momentum
+    angle, and the two agree with the lab angle only for omega << m_chi.
     """
     ratio = lab_recoil_ratio(mchi, omega, theta)
     return ratio**2 / (64.0 * np.pi**2 * mchi**2)
@@ -413,10 +413,12 @@ def dsigma_dOmega_fermionic(mchi, theta, E_gamma, c_s, c_p, Lambda, operator="ra
 
     Amplitude-squared conventions
     -----------------------------
-    All |M|^2 expressions are summed (not averaged) over initial DM spins
-    and summed over final spins, then divided by the flux factor 2s in the
-    lab frame. The phase-space denominator is therefore 64 pi^2 s (not
-    128 pi^2 s).
+    Every amp2 below is <|M|^2>, averaged over the initial DM spin (1/2) and
+    photon polarisation (1/2) and summed over the final ones. It multiplies
+    lab_dsigma_prefactor = (omega'/omega)^2 / (64 pi^2 m^2), the two-body
+    factor of dsigma/dOmega for a DM target at rest, which follows from
+    dsigma/dt = <|M|^2> / (64 pi m^2 omega^2) and dt = 2 omega'^2 dcos(theta).
+    See "Spin convention" below.
 
     References
     ----------
@@ -444,7 +446,11 @@ def dsigma_dOmega_fermionic(mchi, theta, E_gamma, c_s, c_p, Lambda, operator="ra
       * Rayleigh normalisation (factor 64): the operator source is Weiner &
         Yavin, arXiv:1206.2910, who define
         L = (c/4 Lambda^3) [chibar chi F F + chibar i g5 chi F Ftilde]  -- WITH
-        the 1/4.  The 64 = 16 [(1/4)^2 in |M|^2] x 4 [initial-state averaging].
+        the 1/4.  The two-photon matrix element of F F is 4 [(k1.k2)(e1.e2)
+        - (k1.e2)(k2.e1)], so the (1/4)^2 of the coupling cancels in |M|^2.
+        The polarisation sum gives t^2/2 and the Dirac trace 2 (4 m^2 - t),
+        and the initial-state average (1/4) leaves c^2 (4 m^2 - t) t^2 /
+        (4 Lambda^6) for the even operator.
         Naive single-contraction Feynman rules in this convention reproduce WY
         Eq. (15), sigma v(chi chi -> gamma gamma) = g^2 m^4/(4 pi
         Lambda^6), exactly (tests/test_eft_realphoton_amplitudes.py::

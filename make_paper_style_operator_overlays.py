@@ -1007,16 +1007,6 @@ def plot_panel(
     for limit in get_operator_limits(operator_key, include_generated=False):
         mchi = np.asarray(limit["data"]["mchi_GeV"], dtype=float)
         lam = np.asarray(limit["data"]["lambda_plot_GeV"], dtype=float)
-        path = Path(limit["path"])
-        stem_lower = path.stem.lower()
-
-        if cfg["majorana"] and cfg["operator"] in ("rayleigh_even", "rayleigh_odd"):
-            indirect_tags = ("fermi", "hess", "ams", "cta", "indirect")
-            direct_tags = ("xenon", "lz", "lux", "pandax", "direct", "dd")
-            if any(tag in stem_lower for tag in indirect_tags) and not any(
-                tag in stem_lower for tag in direct_tags
-            ):
-                lam = lam * 2**(1/6)   # Majorana rate is 2x Dirac at fixed Lambda for annihilation bounds
         label = limit["label"]
         color = limit["color"]
         linestyle = limit["linestyle"]

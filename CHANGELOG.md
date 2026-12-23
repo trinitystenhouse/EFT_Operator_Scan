@@ -1,5 +1,17 @@
 # Changelog
 
+## 231226
+
+Small follow-up to 211226 for the same manuscript. No figure, grid or output file changes.
+
+- New `scripts/tau_grav_eval.py`: evaluates the graviton-exchange optical depth of Appendix A from the
+  cross section, with a minimum scattering angle. It shows that the Fig. 1 graviton curve corresponds to a
+  minimum angle of 0.5 degrees and gives about 2e-57 at the Planck mass on the cosmological column.
+- `core/attenuation_eft.py`: docstrings state the averaged squared matrix element and the target-at-rest
+  factor that the code uses. No change to any computed value.
+- `make_paper_style_operator_overlays.py`: removed a rescaling of annihilation curves that applied only to
+  the Majorana Rayleigh-even and Rayleigh-odd panels, which none of the six paper figures draws.
+
 ## 211226
 
 Matches the updated manuscript of arXiv:2608.29546 (arXiv v2).

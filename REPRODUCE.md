@@ -24,6 +24,10 @@ forced to `Agg` inside the scripts.
 
 `bash scripts/reproduce_production.sh figures` runs all of these.
 
+The graviton optical depth quoted in Appendix A (about 2e-57 at the Planck mass, and the 0.5 degree
+minimum angle behind the Fig. 1 graviton curve) comes from `python scripts/tau_grav_eval.py`, which needs
+only the standard library and runs in under a second.
+
 ## Foreground-model boundary files
 
 The halo result in Figs. 2 to 6 is the range over four foreground models. The 90% CL boundary
